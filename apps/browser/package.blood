@@ -1,0 +1,13 @@
+/// A terminal browser for ClickHouse.
+Package {
+    name: "browser"
+    version: "0.1.0"
+    entry: "browser.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "clickhouse", caps: [] }
+        Dep { name: "clickhouse.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

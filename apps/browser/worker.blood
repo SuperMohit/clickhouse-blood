@@ -1,0 +1,100 @@
+/// Runs queries away from the screen, one at a time, so that the screen never waits for the network.
+namespace browser
+
+/// Most rows fetched for one query.
+const MAX_ROWS: u64 = 1000
+
+/// Rows are passed on when there are this many, or after `BATCH_NS`.
+priv const BATCH_ROWS: u64 = 100
+priv const BATCH_NS: u64 = 50_000_000
+
+/// Where the worker's messages go.
+@derive(Copy)
+struct Reports {
+    inbox: view std.sync.Channel<Msg>
+    waker: terminal.Waker
+}
+
+/// The screen may have quit, in which case nobody needs the message.
+priv fn Reports.send(r: Reports, move msg: Msg) needs { terminal.TermWakeSys } {
+    if r.inbox.send(move msg) is .Ok(_) { let _ = r.waker.wake() }
+}
+
+/// Runs jobs until `starts` is closed. A job's number in `cancels` stops it.
+fn work(c: clickhouse.http.Config, starts: std.sync.Channel<(u64, str)>, cancels: std.sync.Channel<u64>, to: Reports) needs { http.Client, std.tasks.Tasks, terminal.TermWakeSys } {
+    while (try starts.recv()) is .Ok(next) {
+        let job = next.0
+        let from = std.perf.now_ns()
+        // The first to finish stops the others, and a stopped query closes its connection.
+        let end = race {
+            run_query(c, job, next.1, to),
+            wait_for_cancel(cancels, job),
+            tick(job, from, to),
+        }
+        to.send(Msg.Ended { job, end, ms: since(from) })
+    }
+}
+
+priv fn since(from: u64) -> u64 { (std.perf.now_ns() - from) / 1_000_000 }
+
+priv fn wait_for_cancel(cancels: std.sync.Channel<u64>, job: u64) -> End {
+    // A cancel for an earlier job may still be waiting here.
+    while (try cancels.recv()) is .Ok(n) {
+        if n >= job { break }
+    }
+    .Cancelled
+}
+
+/// Reports the time until it is stopped.
+priv fn tick(job: u64, from: u64, to: Reports) -> End needs { std.tasks.Tasks, terminal.TermWakeSys } {
+    while (try std.tasks.sleep(std.time.millis(100))) is .Ok(_) { to.send(Msg.Tick { job, ms: since(from) }) }
+    .Cancelled
+}
+
+priv fn run_query(c: clickhouse.http.Config, job: u64, sql: str, to: Reports) -> End needs { http.Client, terminal.TermWakeSys } {
+    match try fetch(c, job, sql, to) {
+        .Ok(end) => end,
+        .Err(err) => End.Failed { why: explain(err) },
+    }
+}
+
+/// Without the first setting, a server goes on working on a query after we hang up.
+fn read_only(sql: str) -> clickhouse.http.Query {
+    clickhouse.http.Query.new(sql).with_setting("cancel_http_readonly_queries_on_client_close", "1").with_setting("readonly", "2")
+}
+
+priv fn fetch(c: clickhouse.http.Config, job: u64, sql: str, to: Reports) -> End needs { http.Client, terminal.TermWakeSys } fails { clickhouse.http.Error } {
+    let s = clickhouse.http.open_stream<clickhouse.AnyRow>(c, read_only(sql))?
+    defer s.close()
+    to.send(Msg.Columns { job, names: [column.name.clone() for column in s.columns()] })
+    let count: u64 = 0
+    let batch: Vec<Vec<str>> = []
+    let sent = std.perf.now_ns()
+    loop {
+        let row = s.next() catch {
+            err => {
+                to.send(Msg.Rows { job, rows: move batch })
+                fail err
+            },
+        }
+        let .Some(any) = row else { break }
+        batch.push([cell_text(x) for x in any.values])
+        count += 1
+        if count == MAX_ROWS { break }
+        if batch.len() >= BATCH_ROWS || std.perf.now_ns() - sent > BATCH_NS {
+            to.send(Msg.Rows { job, rows: std.mem.take(mut batch) })
+            sent = std.perf.now_ns()
+        }
+    }
+    to.send(Msg.Rows { job, rows: move batch })
+    if count == MAX_ROWS { .Capped } else { .Done }
+}
+
+fn explain(err: clickhouse.http.Error) -> str {
+    match err {
+        .Server { message, .. } => message.clone(),
+        .Transport { kind } => "Could not reach the server: $kind",
+        .WrongFormat { .. } => "The statement returned no table. Leave out FORMAT, and use statements that return rows.",
+        _ => "$err",
+    }
+}

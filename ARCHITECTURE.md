@@ -17,7 +17,7 @@ and use it over plain HTTP to a local or trusted server.
 ## Layers
 
 ```text
-browser app (tui)                                        planned
+browser app (tui)                                        started
    └─ Source interface ─┬─ ClickHouse adapter
                         └─ SQLite / Postgres adapters (via sql)
 
@@ -33,7 +33,7 @@ pkg/clickhouse/          pure core
 pkg/clickhouse/wire/     RowBinary readers and writers
 pkg/clickhouse/http/     queries over HTTP, buffered and streamed
 tests/live/              checks against a real server
-apps/browser/            planned
+apps/browser/            terminal browser
 tests/fixtures/          bytes captured from a real server
 ```
 
@@ -119,5 +119,13 @@ Known limits, and which of them wait on Blood: [LIMITS.md](LIMITS.md).
 
 ## Browser
 
-Three panes: tables, query editor and results. Queries run in the background and can be cancelled. Results load a
-page at a time. Read-only by default. ClickHouse first, then SQLite and Postgres through `sql`.
+Today: a query box and its results. Planned: a list of tables, results a page at a time, then SQLite and Postgres
+through `sql`.
+
+- `state.blood` holds what is on the screen and `screen.blood` draws it. Neither touches the terminal or the network, so
+  tests drive them directly.
+- `worker.blood` runs one query at a time in its own task, and sends messages that wake the screen. Each query races
+  against a cancel signal, and losing closes its connection. Messages carry the query's number, so late ones are ignored.
+- **Closing the connection is not enough to stop a query.** The server went on working until
+  `cancel_http_readonly_queries_on_client_close` was set, which only applies to read-only queries.
+- `readonly=2` makes the server refuse writes, whatever the SQL says.

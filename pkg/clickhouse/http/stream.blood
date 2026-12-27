@@ -19,6 +19,7 @@ priv enum Progress {
 /// The rows of a running query. Take them with `next`, then `close` it, even when not all were read.
 pub linear struct RowStream<T> {
     priv body: http.BodyHandle
+    priv header: clickhouse.Header
     priv decoder: clickhouse.Decoder<T>
     /// Bytes that have arrived. Those before `at` belong to rows already returned.
     priv buffer: std.bytes.Bytes
@@ -65,8 +66,11 @@ pub fn open_stream<T: clickhouse.Row>(c: Config, q: Query) -> RowStream<T> needs
         }
     }
     let decoder = clickhouse.Decoder.new<T>(header) catch { err => fail Error.Decode { row: 0, err } }
-    RowStream { body, decoder, buffer, at, progress, tag, rows: 0, max_buffer: c.max_reply_bytes }
+    RowStream { body, header, decoder, buffer, at, progress, tag, rows: 0, max_buffer: c.max_reply_bytes }
 }
+
+/// The result's columns, including any that `T` has no field for.
+pub fn RowStream.columns<T>(s: RowStream<T>) -> view Vec<clickhouse.Column> from { s } { s.header.columns }
 
 /// The next row, or `.None` after the last one. `.None` means that the query succeeded: a failure at
 /// any point is an error here, after the rows that came before it.

@@ -1,0 +1,157 @@
+/// What the browser knows, and how messages and keys change it. Nothing here touches the terminal or
+/// the network.
+namespace browser
+
+/// How a query ended.
+@derive(Eq, Show)
+enum End {
+    Done
+    /// It was stopped at `MAX_ROWS`, so there may be more.
+    Capped
+    Cancelled
+    Failed { why: str }
+}
+
+/// What the worker reports. `job` tells late messages of an earlier query apart.
+@derive(Eq, Show)
+enum Msg {
+    Columns { job: u64, names: Vec<str> }
+    Rows { job: u64, rows: Vec<Vec<str>> }
+    Tick { job: u64, ms: u64 }
+    Ended { job: u64, end: End, ms: u64 }
+}
+
+/// What the worker should do.
+@derive(Eq, Show)
+enum Command {
+    Start { job: u64, sql: str }
+    Cancel { job: u64 }
+}
+
+@derive(Copy, Eq, Show)
+enum Pane { Query, Results }
+
+struct State {
+    input: tui.TextInputState = tui.TextInputState.single_line()
+    pane: Pane = .Query
+    /// The latest query; 0 before the first.
+    job: u64 = 0
+    running: bool = false
+    end: Option<End> = .None
+    ms: u64 = 0
+    columns: Vec<str> = []
+    /// Width of each column in terminal cells.
+    widths: Vec<u16> = []
+    rows: Vec<Vec<str>> = []
+    table: tui.kit.TableState = tui.kit.TableState.new()
+    first_column: u64 = 0
+    /// How many rows the last frame had room for.
+    view_rows: u64 = 1
+}
+
+priv const MAX_WIDTH: u64 = 40
+
+fn State.receive(mut s: State, move msg: Msg) -> tui.Action {
+    let job = match msg {
+        .Columns { job, .. } | .Rows { job, .. } | .Tick { job, .. } | .Ended { job, .. } => job,
+    }
+    if job != s.job || !s.running { return .None }
+    match move msg {
+        .Columns { names, .. } => {
+            s.widths = [fit_width(0, n) for n in names]
+            s.columns = names
+        },
+        .Rows { rows, .. } => {
+            for row in move rows {
+                for i in 0..row.len() { s.widths[i] = fit_width(s.widths[i], row[i]) }
+                s.rows.push(row)
+            }
+        },
+        .Tick { ms, .. } => s.ms = ms,
+        .Ended { end, ms, .. } => {
+            s.running = false
+            s.end = .Some(end)
+            s.ms = ms
+        },
+    }
+    .Redraw
+}
+
+priv fn fit_width(now: u16, text: str) -> u16 {
+    let want = text.str_width()
+    let most = if want > MAX_WIDTH { MAX_WIDTH } else { want }
+    if most > now.to_u64() { most.to_u16() } else { now }
+}
+
+/// Handles a key, adding what the worker has to do to `todo`.
+fn State.press(mut s: State, ev: terminal.Event, mut todo: Vec<Command>) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if code == terminal.KEY_ESCAPE {
+        if !s.running { return .None }
+        s.stop(mut todo)
+        return .Redraw
+    }
+    if code == terminal.KEY_TAB {
+        s.pane = if s.pane == .Query { .Results } else { .Query }
+        return .Redraw
+    }
+    if s.pane == .Query {
+        if code == terminal.KEY_ENTER { return s.start(mut todo) }
+        return match s.input.handle_key(tui.KeyEvent { code, mods, kind }) {
+            .None => .None,
+            _ => .Redraw,
+        }
+    }
+    if code == terminal.KEY_LEFT && s.first_column > 0 {
+        s.first_column -= 1
+        return .Redraw
+    }
+    if code == terminal.KEY_RIGHT && s.first_column + 1 < s.columns.len() {
+        s.first_column += 1
+        return .Redraw
+    }
+    if s.table.handle_key(ev, s.rows.len(), s.view_rows) { .Redraw } else { .None }
+}
+
+fn State.paste(mut s: State, text: str) -> tui.Action {
+    if s.pane == .Query && s.input.paste(text) { .Redraw } else { .None }
+}
+
+/// Gives up on the running query without waiting for the worker.
+priv fn State.stop(mut s: State, mut todo: Vec<Command>) {
+    todo.push(Command.Cancel { job: s.job })
+    s.running = false
+    s.end = .Some(End.Cancelled)
+}
+
+priv fn State.start(mut s: State, mut todo: Vec<Command>) -> tui.Action {
+    let sql = s.input.text().trim().clone()
+    if sql == "" { return .None }
+    if s.running { s.stop(mut todo) }
+    s.job += 1
+    s.running = true
+    s.end = .None
+    s.ms = 0
+    s.columns = []
+    s.widths = []
+    s.rows = []
+    s.table = tui.kit.TableState.new()
+    s.first_column = 0
+    todo.push(Command.Start { job: s.job, sql })
+    .Redraw
+}
+
+/// The line that says how the query is going.
+fn State.status(s: State) -> str {
+    let time = "${s.ms / 1000}.${s.ms % 1000 / 100} s"
+    let rows = if s.rows.len() == 1 { "1 row" } else { "${s.rows.len()} rows" }
+    if s.running { return "Running  $time  $rows" }
+    match s.end {
+        .None => "Ready",
+        .Some(.Done) => "$rows  $time",
+        .Some(.Capped) => "First $rows  $time",
+        .Some(.Cancelled) => "Cancelled  $time  $rows",
+        .Some(.Failed { .. }) => "Failed  $time  $rows",
+    }
+}

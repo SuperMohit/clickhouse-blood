@@ -1,0 +1,16 @@
+/// Rows of queries whose columns are not known in advance.
+namespace clickhouse
+
+/// Every column of a row, in order. Prefer a struct when the columns are known: it is faster, and its
+/// types are checked.
+@derive(Eq, Show)
+pub struct AnyRow { pub values: Vec<Value> }
+
+impl Row for AnyRow {
+    fn find_columns(h: Header) -> Vec<u64> fails { Error } { [i for i in 0..h.columns.len()] }
+    fn read_fields(types: [Type], starts: [u64], b: [u8], mut at: u64) -> AnyRow fails { Error } {
+        let values: Vec<Value> = Vec.with_capacity(types.len())
+        for i in 0..types.len() { values.push(clickhouse.internal.read_field<Value>(types, starts, b, mut at, i)?) }
+        AnyRow { values }
+    }
+}

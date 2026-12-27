@@ -1,0 +1,48 @@
+/// Draws the state.
+namespace browser
+
+/// Lines that are not table rows: the query box, the table's header, the status and the key hints.
+priv const OTHER_LINES: u16 = 6
+
+fn draw(mut s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let height = v.rows
+    s.view_rows = if height > OTHER_LINES { (height - OTHER_LINES).to_u64() } else { 1 }
+    s.table.clamp(s.rows.len(), s.view_rows)
+    v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }) { mut v =>
+        tui.text_input_themed(mut v, "query", mut s.input, "SELECT ...", tui.TextInputOptions {
+            border: .Rounded, border_color: if s.pane == .Query { th.border_focus } else { th.border },
+        })
+        v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+            if s.end is .Some(.Failed { why }) {
+                v.text_untrusted(why, tui.TextOptions { foreground: th.danger.foreground, width: .Fill, wrap: true })
+            }
+            draw_table(s, mut v, th)
+        }
+        tui.kit.status_bar(mut v, "status", s.status(), "Read only")
+        tui.kit.key_hints(mut v, "keys", [
+            tui.kit.KeyHint { key: "Enter", label: "run" }, tui.kit.KeyHint { key: "Esc", label: "cancel" },
+            tui.kit.KeyHint { key: "Tab", label: "query/results" }, tui.kit.KeyHint { key: "Arrows", label: "move" },
+            tui.kit.KeyHint { key: "Ctrl-C", label: "quit" },
+        ])
+    }
+}
+
+priv fn draw_table(s: State, mut v: tui.View<Msg>, th: tui.Theme) {
+    if s.columns.len() == 0 { return }
+    let line = tui.Box { width: .Fill, height: .fixed(1), gap: 2, clip: true }
+    v.row(tui.Box { background: th.raised, ..line }) { mut v =>
+        for i in s.first_column..s.columns.len() {
+            v.text_untrusted(s.columns[i], tui.TextOptions { width: .fixed(s.widths[i]), height: .fixed(1), bold: true })
+        }
+    }
+    let shown = s.table.visible_bounds(s.rows.len(), s.view_rows)
+    for r in shown.0..shown.1 {
+        let picked = s.pane == .Results && r == s.table.selected
+        v.row(tui.Box { background: if picked { th.selected } else { th.base }, ..line }) { mut v =>
+            for i in s.first_column..s.columns.len() {
+                v.text_untrusted(s.rows[r][i], tui.TextOptions { width: .fixed(s.widths[i]), height: .fixed(1) })
+            }
+        }
+    }
+}

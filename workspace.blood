@@ -1,7 +1,8 @@
 Workspace {
     toolchain: "0.0.25"
-    members: ["pkg/clickhouse", "pkg/clickhouse/http", "tests/live"]
+    members: ["pkg/clickhouse", "pkg/clickhouse/http", "tests/live", "apps/browser"]
     grants: [
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }

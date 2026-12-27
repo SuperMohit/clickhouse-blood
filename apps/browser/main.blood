@@ -1,0 +1,66 @@
+/// A terminal browser for ClickHouse. `CLICKHOUSE_URL`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD` and
+/// `CLICKHOUSE_DATABASE` say where to connect.
+namespace browser
+
+priv fn env(name: str, otherwise: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? otherwise.clone() }
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+        http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let c = clickhouse.http.Config {
+            url: env("CLICKHOUSE_URL", "http://127.0.0.1:8123"),
+            user: env("CLICKHOUSE_USER", "default"),
+            password: env("CLICKHOUSE_PASSWORD", ""),
+            database: env("CLICKHOUSE_DATABASE", ""),
+        }
+        let config = tui.RunConfig { title: "ClickHouse" }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(64)
+        defer std.sync.Channel.release(move inbox)
+        let starts = std.sync.Channel.new<(u64, str)>(0)
+        defer std.sync.Channel.release(move starts)
+        let cancels = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move cancels)
+        let waker = wake.waker()
+        let state = State {}
+        let status: i32 = 0
+        scope {
+            let worker = fork { work(c, starts, cancels, Reports { inbox, waker }) }
+            status = tui.run(
+                mut rt, mut state, config, wake, inbox,
+                { mut s, mut v => draw(mut s, mut v) },
+                { mut s, move msg => s.receive(move msg) },
+                { mut s, ev, rx =>
+                    let todo: Vec<Command> = []
+                    let action = match ev {
+                        .Paste { span } => s.paste(pasted(rx, span)),
+                        _ => s.press(ev, mut todo),
+                    }
+                    for command in move todo {
+                        match move command {
+                            .Start { job, sql } => { let _ = starts.try_send((job, sql)) },
+                            .Cancel { job } => { let _ = cancels.try_send(job) },
+                        }
+                    }
+                    action
+                },
+            )
+            // Closing these ends the running query and then the worker.
+            std.sync.Channel.close(inbox)
+            std.sync.Channel.close(starts)
+            std.sync.Channel.close(cancels)
+            std.tasks.Task.join_ok(move worker)
+        }
+        if status == 0 { 0 } else { 1 }
+    }
+}
+
+priv fn pasted(rx: [u8], span: std.bytes.Span) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(rx[span.off.to_u64()..(span.off + span.len).to_u64()])
+    std.bytes.Bytes.into_str_lossy(move out)
+}

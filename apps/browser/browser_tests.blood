@@ -1,0 +1,105 @@
+namespace browser
+
+priv fn key(code: u32) -> terminal.Event { terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS } }
+
+/// Types `sql` and presses Enter.
+priv fn ask(mut s: State, sql: str) -> Vec<Command> {
+    let todo: Vec<Command> = []
+    let raw: [u8] = sql
+    s.pane = .Query
+    s.input.clear()
+    for c in raw { let _ = s.press(key(c.to_u32()), mut todo) }
+    let _ = s.press(key(terminal.KEY_ENTER), mut todo)
+    todo
+}
+
+/// Two columns and `count` rows.
+priv fn fill(mut s: State, count: u64) {
+    let _ = s.receive(Msg.Columns { job: s.job, names: ["id", "name"] })
+    let _ = s.receive(Msg.Rows { job: s.job, rows: [["$i", "row $i"] for i in 0..count] })
+}
+
+test "a query is started, shown and finished" {
+    let s = State {}
+    let app = tui.TestApp.new<Msg>(60, 12)
+    assert ask(mut s, "SELECT 1") == [Command.Start { job: 1, sql: "SELECT 1" }]
+    let _ = s.receive(Msg.Tick { job: 1, ms: 1250 })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("SELECT 1")
+    assert app.contains("Running  1.2 s")
+    fill(mut s, 3)
+    let _ = s.receive(Msg.Ended { job: 1, end: End.Done, ms: 1400 })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("id  name")
+    assert app.contains("2   row 2")
+    assert app.contains("3 rows  1.4 s")
+}
+
+test "an empty query is not sent" {
+    let s = State {}
+    assert ask(mut s, "  ") == []
+    assert !s.running
+}
+
+test "Escape cancels at once, and late messages change nothing" {
+    let s = State {}
+    let _ = ask(mut s, "SELECT 1")
+    fill(mut s, 2)
+    let todo: Vec<Command> = []
+    let _ = s.press(key(terminal.KEY_ESCAPE), mut todo)
+    assert todo == [Command.Cancel { job: 1 }]
+    assert s.end == .Some(End.Cancelled) && !s.running
+    fill(mut s, 5)
+    let _ = s.receive(Msg.Ended { job: 1, end: End.Done, ms: 9 })
+    assert s.rows.len() == 2 && s.end == .Some(End.Cancelled)
+    // There is nothing left to cancel.
+    let _ = s.press(key(terminal.KEY_ESCAPE), mut todo)
+    assert todo.len() == 1
+}
+
+test "a new query replaces the running one, whose messages are ignored" {
+    let s = State {}
+    let _ = ask(mut s, "SELECT 1")
+    fill(mut s, 2)
+    assert ask(mut s, "SELECT 2") == [Command.Cancel { job: 1 }, Command.Start { job: 2, sql: "SELECT 2" }]
+    assert s.rows.len() == 0
+    let _ = s.receive(Msg.Rows { job: 1, rows: [["9", "old"]] })
+    let _ = s.receive(Msg.Ended { job: 1, end: End.Cancelled, ms: 9 })
+    assert s.running && s.rows.len() == 0
+}
+
+test "moving through rows and columns" {
+    let s = State {}
+    let app = tui.TestApp.new<Msg>(60, 12)
+    let _ = ask(mut s, "SELECT 1")
+    fill(mut s, 50)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("row 5") && !app.contains("row 6")
+    let todo: Vec<Command> = []
+    for code in [terminal.KEY_TAB, terminal.KEY_END, terminal.KEY_RIGHT] { let _ = s.press(key(code), mut todo) }
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("row 49") && !app.contains("id  name") && app.contains("name")
+    assert todo == []
+}
+
+test "an error is shown whole, and control characters are not sent to the terminal" {
+    let s = State {}
+    let app = tui.TestApp.new<Msg>(60, 14)
+    let _ = ask(mut s, "SELEC")
+    let _ = s.receive(Msg.Ended { job: 1, end: End.Failed { why: "Code: 62. Syntax error \x1b[31m near a word that is far along the line: the end" }, ms: 5 })
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Code: 62") && app.contains("the end") && app.contains("Failed")
+    assert !app.ansi_str().contains("[31m near")
+}
+
+test "values as cells" {
+    let list = clickhouse.Value.Array { items: [clickhouse.Value.Text { value: "a, b" }, clickhouse.Value.Null] }
+    assert cell_text(list) == "['a, b', NULL]"
+    assert cell_text(clickhouse.Value.Bytes { value: [97, 98, 0] }) == "ab"
+    assert cell_text(clickhouse.Value.Bytes { value: [255, 0] }) == "0xff00"
+    assert cell_text(clickhouse.Value.DateTime { value: clickhouse.DateTime { seconds: 0 } }).starts_with("1970-01-01T00:00:00")
+    let long = ""
+    for _ in 0..600 { long.push("é") }
+    let short = cell_text(clickhouse.Value.Text { value: long })
+    assert short.ends_with("é…") && short.len() < 1010
+}

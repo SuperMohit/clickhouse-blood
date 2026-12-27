@@ -26,4 +26,6 @@ Check this list each time the Blood version in `workspace.blood` changes. Last c
 | A streamed query's error is found only where a row would start. ClickHouse 24.10 and 26.12 always put it there. If a server without `X-ClickHouse-Exception-Tag` ever wrote it inside a row, it would show up as a decode error, or could be read as part of a string | Nothing to do unless a server is seen doing it. Newer servers also break the connection, so they are safe either way |
 | Replies are not compressed | `enable_http_compression=1` with `http.Client.Decompress`. 24.10 sent an unreadable zstd reply for a failed query in one test, so check errors first |
 | Streamed rows are owned structs, so long strings allocate | Lent rows, which need a second kind of `FromColumn` |
+| The browser shows only the first 1,000 rows, and an error above the rows can push the selected one off the screen | Load a page at a time, and count the error's lines in `screen.blood` |
+| Browsing very long rows takes much server memory, because ClickHouse builds blocks of about 65,000 rows | Set `max_block_size` in the SQL. Setting it for every query would slow down large scans |
 | No automatic retries over HTTP | The client cannot tell a read from a write in SQL text, so the caller has to say which it is |

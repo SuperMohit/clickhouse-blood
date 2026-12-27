@@ -1,0 +1,59 @@
+namespace browser
+
+/// A reply with one `UInt8` column and `count` rows.
+priv fn numbers(count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    clickhouse.wire.write_varint(mut out, 1)
+    clickhouse.wire.write_bytes(mut out, "n")
+    clickhouse.wire.write_bytes(mut out, "UInt8")
+    for _ in 0..count { out.push_byte(7) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Runs one query against a server that replies with `count` rows, and returns every message but ticks.
+priv fn messages(count: u64) -> Vec<Msg> needs { http.Client, http.ClientStubCtrl, std.tasks.Tasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys } fails { http.InvalidHeader } {
+    let out: Vec<Msg> = []
+    let headers = http.ClientHeaders.new()
+    headers.set("X-ClickHouse-Format", "RowBinaryWithNamesAndTypes")?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 200, headers, numbers(count)))
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(0)
+    defer std.sync.Channel.release(move inbox)
+    let starts = std.sync.Channel.new<(u64, str)>(0)
+    defer std.sync.Channel.release(move starts)
+    let cancels = std.sync.Channel.new<u64>(0)
+    defer std.sync.Channel.release(move cancels)
+    // Left over from an earlier query, so it must not stop this one.
+    let _ = cancels.try_send(1)
+    let _ = starts.try_send((2, "SELECT 1"))
+    std.sync.Channel.close(starts)
+    work(clickhouse.http.Config { url: "http://db" }, starts, cancels, Reports { inbox, waker: wake.waker() })
+    while inbox.try_recv() is .Ok(msg) {
+        if !(msg is .Tick { .. }) { out.push(msg) }
+    }
+    let sent = http.ClientStubCtrl.requests()
+    for r in sent { assert r.url.contains("&cancel_http_readonly_queries_on_client_close=1&readonly=2") }
+    out
+}
+
+test "the worker reports columns, rows and the end, and ignores an old cancel" {
+    provide { std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(.empty()) } {
+        let got = messages(250)?
+        assert got[0] == Msg.Columns { job: 2, names: ["n"] }
+        let rows: u64 = 0
+        for m in got { if m is .Rows { rows: some, .. } { rows += some.len() } }
+        assert rows == 250
+        assert got[got.len() - 1] is .Ended { job: 2, end: End.Done, .. }
+    }
+}
+
+test "the worker stops at the row limit" {
+    provide { std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, http.Client.Stub(.empty()) } {
+        let got = messages(MAX_ROWS + 1)?
+        let rows: u64 = 0
+        for m in got { if m is .Rows { rows: some, .. } { rows += some.len() } }
+        assert rows == MAX_ROWS
+        assert got[got.len() - 1] is .Ended { job: 2, end: End.Capped, .. }
+    }
+}

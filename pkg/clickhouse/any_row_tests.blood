@@ -1,0 +1,11 @@
+namespace clickhouse
+
+test "a row of any columns, even with the same name" {
+    let h = Header { columns: [column("x", "UInt8")?, column("x", "Nullable(String)")?, column("e", "Enum8('a' = 1)")?] }
+    let d = Decoder.new<AnyRow>(h)?
+    let at: u64 = 0
+    let b = b"\x05\x00\x02hi\x01\x06\x01\x01"
+    assert d.read(b, mut at)? == AnyRow { values: [Value.UInt { value: 5 }, Value.Text { value: "hi" }, Value.Text { value: "a" }] }
+    assert d.read(b, mut at)? == AnyRow { values: [Value.UInt { value: 6 }, Value.Null, Value.Text { value: "a" }] }
+    assert at == b.len()
+}

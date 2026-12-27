@@ -66,12 +66,15 @@ Package {
 }
 ```
 
+`clickhouse.AnyRow`, `RowStream.columns` and the browser are newer than v0.1.0.
+
 ## What to call
 
 | To | Use |
 |---|---|
 | Read a result that fits in memory | `fetch_all`, `fetch_one`, `fetch_optional` |
 | Read a result of any size | `for_each`, `open_stream` |
+| Read columns you do not know in advance | `clickhouse.AnyRow` as the row type, and `RowStream.columns` |
 | Insert rows you already have | `insert` |
 | Insert more rows than fit in memory | `open_inserter` |
 | Run a statement that returns no rows | `execute` |
@@ -95,6 +98,17 @@ All are in `clickhouse.http`. `blood map 'clickhouse.*' --docs` lists everything
 | `JSON`, `Variant`, `Dynamic` | `clickhouse.Json`, `clickhouse.Value`. Read only |
 
 `LowCardinality(T)` is the same as `T`. [LIMITS.md](LIMITS.md) lists what is missing.
+
+## Browser
+
+A first version of a terminal browser: type a query, and move through up to 1,000 rows of its result. It only reads,
+keeps responding while a query runs, and Escape stops the query on the server too.
+
+```sh
+CLICKHOUSE_URL=http://127.0.0.1:8123 CLICKHOUSE_PASSWORD=... blood run browser.main
+```
+
+`CLICKHOUSE_USER` and `CLICKHOUSE_DATABASE` work as well.
 
 ## Development
 
