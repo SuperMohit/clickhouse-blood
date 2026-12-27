@@ -1,0 +1,156 @@
+/// `JSON`, `Variant` and `Dynamic` values captured from ClickHouse 24.10, with every type a `Dynamic` can
+/// carry. `tests/fixtures/json.sql` is the query, and `json.rowbinary` holds the same bytes as `captured_json`.
+namespace clickhouse
+
+priv fn captured_json() -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded("08016a057479706564027630027631027632076e756d62657273077363616c617273066e6573746564044a534f4e424a")?
+    let _ = out.push_hex_decoded("534f4e286d61785f64796e616d69635f70617468733d382c2060612e62602055496e7433322c20534b4950207a2c2053")?
+    let _ = out.push_hex_decoded("4b4950205245474558502027712e2a27292556617269616e742841727261792855496e7438292c20537472696e672c20")?
+    let _ = out.push_hex_decoded("55496e743634292556617269616e742841727261792855496e7438292c20537472696e672c2055496e74363429175661")?
+    let _ = out.push_hex_decoded("7269616e7428537472696e672c2055496e743634290e41727261792844796e616d6963290e41727261792844796e616d")?
+    let _ = out.push_hex_decoded("6963290e41727261792844796e616d69632907016f1e30008002100000000201016b0a010000000000000001016b1501")?
+    let _ = out.push_hex_decoded("7a016c1e230a020001000000000000000002000000000000000173150378207901742d0101651e23150001660e000000")?
+    let _ = out.push_hex_decoded("000000f83f03612e620a2a000000000000000203612e622a00000001630a070000000000000002070000000000000001")?
+    let _ = out.push_hex_decoded("0178ff0f0001010202000303000000040400000000000000050500000000000000000000000000000006060000000000")?
+    let _ = out.push_hex_decoded("000000000000000000000000000000000000000000000000000007ff08feff09fdffffff0afcffffffffffffff0bfbff")?
+    let _ = out.push_hex_decoded("ffffffffffffffffffffffffffff0cfaffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0d")?
+    let _ = out.push_hex_decoded("0000c03f0e000000000000d0bf0e0f0c4d10bbf1ffff11257d93651203555443257d936513032edb20c88c0100001403")?
+    let _ = out.push_hex_decoded("035554432edb20c88c010000160361620017020162fe016101fe18010163e803e80319090297ffffff1a120269000000")?
+    let _ = out.push_hex_decoded("000000001b2602690000000000000000000000000000001c4c0269000000000000000000000000000000000000000000")?
+    let _ = out.push_hex_decoded("000000000000000000001d7766554433221100ffeeddccbbaa99880b1e230102000100021f0201150101782002016101")?
+    let _ = out.push_hex_decoded("01621501017827150101016b011e261501026c63280403020129000000000000000000000000000000012d011e2a0215")?
+    let _ = out.push_hex_decoded("01010001761e2b20011501641e300080082001017101010172010173010201710001700701")?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(clickhouse.Row)
+priv struct Loose {
+    j: Json
+    typed: Json
+    v0: Value
+    v1: Value
+    v2: Value
+    numbers: Vec<Value>
+    scalars: Vec<Value>
+    nested: Value
+}
+
+@derive(clickhouse.Row)
+priv struct OneLoose { v1: Value }
+
+priv fn int(value: i64) -> Value { .Int { value } }
+priv fn uint(value: u64) -> Value { .UInt { value } }
+priv fn text(value: str) -> Value { .Text { value: value.clone() } }
+priv fn entry(path: str, move value: Value) -> JsonPath { JsonPath { path: path.clone(), value } }
+
+test "JSON, Variant and Dynamic from a real server" {
+    let b = captured_json()?
+    let at: u64 = 0
+    let h = Header.read(b, mut at)?
+    let d = Decoder.new<Loose>(h)?
+    let row = d.read(b, mut at)?
+    assert at == b.len()
+
+    assert row.j.get("a.b") == .Some(int(42))
+    assert row.j.get("s") == .Some(text("x y"))
+    assert row.j.get("f") == .Some(Value.Float { value: 1.5 })
+    assert row.j.get("t") == .Some(Value.Bool { value: true })
+    assert row.j.get("n") is .None
+    assert row.j.get("a") is .None
+    assert row.j.get("l") == .Some(Value.Array { items: [int(1), int(2)] })
+    assert row.j.get("o") == .Some(Value.Array {
+        items: [
+            Value.Json { value: Json { paths: [entry("k", int(1))] } },
+            Value.Json { value: Json { paths: [entry("k", text("z"))] } },
+        ],
+    })
+    assert row.typed == Json { paths: [entry("a.b", uint(42)), entry("c", int(7))] }
+
+    assert row.v0 == uint(7)
+    assert row.v1 == text("x")
+    assert row.v2 == Value.Null
+
+    assert row.numbers == [
+        Value.Null, uint(1), uint(2), uint(3), uint(4),
+        Value.UInt128 { value: UInt128 { hi: 0, lo: 5 } },
+        Value.UInt256 { value: UInt256 { limbs: [6, 0, 0, 0] } },
+        int(-1), int(-2), int(-3), int(-4),
+        Value.Int128 { value: Int128 { hi: -1, lo: std.u64.MAX - 4 } },
+        Value.Int256 { value: Int256.from_i64(-6) },
+        Value.Float { value: 1.5 }, Value.Float { value: -0.25 },
+    ]
+
+    let price = Decimal { unscaled: Int256.from_i64(105), scale: 2 }
+    let moment = DateTime { seconds: 1704164645 }
+    let precise = DateTime64 { ticks: 1704164645678, precision: 3 }
+    assert row.scalars == [
+        Value.Date { value: Date { days: 19724 } }, Value.Date32 { value: Date32 { days: -3653 } },
+        Value.DateTime { value: moment }, Value.DateTime { value: moment },
+        Value.DateTime64 { value: precise }, Value.DateTime64 { value: precise },
+        Value.Bytes { value: [97, 98, 0] }, text("b"), text("c"),
+        Value.Decimal { value: Decimal { unscaled: Int256.from_i64(-105), scale: 2 } },
+        Value.Decimal { value: price }, Value.Decimal { value: price }, Value.Decimal { value: price },
+        Value.Uuid { value: Uuid { hi: 0x0011223344556677, lo: 0x8899aabbccddeeff } },
+    ]
+
+    let pair = Value.Tuple { items: [uint(1), text("x")] }
+    assert row.nested == Value.Array {
+        items: [
+            Value.Array { items: [uint(1), uint(2)] }, pair.clone(), pair.clone(),
+            Value.Array { items: [Value.Tuple { items: [text("k"), uint(1)] }] },
+            Value.Array { items: [text("lc")] },
+            Value.Ipv4 { value: std.sys.Ipv4Addr.from_bits(0x01020304) },
+            Value.Ipv6 { value: std.sys.Ipv6Addr.LOCALHOST },
+            Value.Bool { value: true }, Value.Array { items: [text("v")] }, Value.Array { items: [text("d")] },
+            Value.Array { items: [Value.Json { value: Json { paths: [entry("q", uint(0)), entry("p", int(1))] } }] },
+        ],
+    }
+}
+
+test "loose columns that no field wants are skipped, and a cut row can be retried" {
+    let b = captured_json()?
+    let at: u64 = 0
+    let h = Header.read(b, mut at)?
+    check_cuts<Loose>(h, b, at)?
+    check_cuts<OneLoose>(h, b, at)?
+}
+
+/// Every column of a captured row, read as a `Value` instead of its own type.
+priv fn read_all_values(b: [u8]) -> u64 fails { Error } {
+    let at: u64 = 0
+    let h = Header.read(b, mut at)?
+    for c in h.columns { let _ = Value.read(c.ty, b, mut at)? }
+    at
+}
+
+test "a Value reads every type" {
+    let all = golden()?
+    assert read_all_values(all)? == all.len()
+    let wide = captured_wide()?
+    assert read_all_values(wide)? == wide.len()
+}
+
+priv fn both_errors(ty: Type, b: [u8]) -> (Option<Error>, Option<Error>) {
+    let at: u64 = 0
+    let read: Result<Value, Error> = try FromColumn.read(ty, b, mut at)
+    let from: u64 = 0
+    (read.err(), (try clickhouse.wire.skip_value(ty, b, mut from)).err())
+}
+
+test "damaged loose values are refused, whether read or skipped" {
+    let variant = Type.parse("Variant(String, UInt8)")?
+    let cases: Vec<(Type, Vec<u8>)> = [
+        (variant, [2, 0]),
+        // An unknown type code, a Decimal(77, 0), a DateTime64(10) and an array of Nothing.
+        (Type.Dynamic, [0x99]), (Type.Dynamic, [0x19, 77, 0]), (Type.Dynamic, [0x13, 10]), (Type.Dynamic, [0x1e, 0, 1]),
+        // Types, and then values, nested far deeper than allowed.
+        (Type.Dynamic, Vec.filled(5000, 0x1e)),
+        (Type.Dynamic, [if i % 4 == 0 { 0x1e } else if i % 4 == 1 { 0x2b } else if i % 4 == 2 { 32 } else { 1 } for i in 0..20000u64]),
+    ]
+    for case in cases {
+        let errors = both_errors(case.0, case.1)
+        assert errors.0 is .Some(Error.Malformed { .. } | Error.UnsupportedType { .. })
+        assert errors.1 == errors.0
+    }
+}

@@ -1,0 +1,29 @@
+/// Why a query over HTTP failed. Each kind needs a different response from the caller.
+namespace clickhouse.http
+
+/// None of these holds the request, whose address contains the query's parameters.
+@derive(Eq, Show)
+pub enum Error {
+    /// ClickHouse refused or could not finish the statement. `code` is its error number, or 0 when it
+    /// sent none, as a proxy in front of it might not. `status` is 200 when a stream failed midway.
+    Server { status: u16, code: u32, message: str }
+    /// The request may not have reached the server, or its reply was lost.
+    Transport { kind: http.RequestError }
+    /// A reply arrived but could not be used, for example because it is over `Config.max_reply_bytes`.
+    Reply { kind: http.ResponseError }
+    /// The reply does not match the row type, or is damaged. `row` counts the rows before it.
+    Decode { row: u64, err: clickhouse.Error }
+    /// A row to insert has a value that its column cannot hold. `row` counts the rows before it.
+    Encode { row: u64, err: clickhouse.Error }
+    /// The table to insert into does not match the row type.
+    Table { err: clickhouse.Error }
+    /// The reply is not in the format this client reads. The SQL may have its own `FORMAT`; `found` is
+    /// empty when the statement returns no rows, in which case use `execute`.
+    WrongFormat { found: str }
+    /// `fetch_one` found nothing.
+    NoRows
+    /// More than one row where at most one was expected.
+    TooManyRows
+    /// The client was called wrongly, and sent nothing.
+    Usage { detail: str }
+}

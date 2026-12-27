@@ -1,0 +1,238 @@
+/// How a Blood type writes itself into a column. Everything here writes the bytes that `FromColumn`
+/// reads, for the same column types.
+namespace clickhouse
+
+/// A type that an inserted row's field can have. It must also be `FromColumn`, whose `accepts` says
+/// which columns it can go into.
+///
+/// Derive both for an enum without payloads. A variant that the column lacks fails `BadValue`.
+@deriver(clickhouse.derive_enum_to_column, attr_owner: clickhouse.FromColumn, uses: [clickhouse.internal.write_enum])
+pub trait ToColumn {
+    /// Appends one value of a type that `accepts` allowed; `ty` is the column's `Type.layout`. Fails
+    /// `BadValue` when the column cannot hold `v`. What it appended before failing is thrown away.
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error }
+}
+
+@cold
+priv fn cannot_write() -> Error { Error.Malformed { detail: "the field type does not accept this column type" } }
+
+@cold
+priv fn bad_value(detail: str) -> Error { Error.BadValue { detail: detail.clone() } }
+
+impl ToColumn for bool {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { clickhouse.wire.write_bool(mut out, v) }
+}
+
+impl ToColumn for u8 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_byte(v) }
+}
+
+impl ToColumn for i8 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_byte(v.to_u8()) }
+}
+
+impl ToColumn for u16 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u16_le(v) }
+}
+
+impl ToColumn for i16 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u16_le(v.to_u16()) }
+}
+
+impl ToColumn for u32 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u32_le(v) }
+}
+
+impl ToColumn for i32 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u32_le(v.to_u32()) }
+}
+
+impl ToColumn for u64 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u64_le(v) }
+}
+
+impl ToColumn for i64 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u64_le(v.to_u64()) }
+}
+
+impl ToColumn for f32 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u32_le(v.to_bits()) }
+}
+
+impl ToColumn for f64 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u64_le(v.to_bits()) }
+}
+
+impl ToColumn for Uuid {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { clickhouse.wire.write_uuid(mut out, v) }
+}
+
+impl ToColumn for str {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { clickhouse.wire.write_bytes(mut out, v) }
+}
+
+/// Goes into a `FixedString` too, padded with zero bytes when it is shorter.
+impl ToColumn for std.bytes.Bytes {
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } {
+        match ty {
+            .FixedString { len } => clickhouse.wire.write_fixed(mut out, v.view_of(), len)?,
+            _ => clickhouse.wire.write_bytes(mut out, v.view_of()),
+        }
+    }
+}
+
+impl<T: ToColumn> ToColumn for Option<T> {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } {
+        let .Nullable { inner } = ty else { fail cannot_write() }
+        match v {
+            .None => clickhouse.wire.write_bool(mut out, true),
+            .Some(x) => {
+                clickhouse.wire.write_bool(mut out, false)
+                T.write(x, inner.view(), mut out)?
+            },
+        }
+    }
+}
+
+/// An `Array`, or a `Map` from pairs. A `Map` keeps repeated keys, as ClickHouse does.
+impl<T: ToColumn> ToColumn for Vec<T> {
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } {
+        let .Array { inner } = ty else { fail cannot_write() }
+        clickhouse.wire.write_varint(mut out, v.len())
+        for x in v { T.write(x, inner.view(), mut out)? }
+    }
+}
+
+impl ToColumn for std.sys.Ipv4Addr {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u32_le(v.bits()) }
+}
+
+impl ToColumn for std.sys.Ipv6Addr {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } {
+        out.push_u64_be(v.hi)
+        out.push_u64_be(v.lo)
+    }
+}
+
+impl<A: ToColumn, B: ToColumn> ToColumn for (A, B) {
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } {
+        let .Tuple { items } = ty else { fail cannot_write() }
+        A.write(v.0, items[0].ty, mut out)?
+        B.write(v.1, items[1].ty, mut out)?
+    }
+}
+
+impl<A: ToColumn, B: ToColumn, C: ToColumn> ToColumn for (A, B, C) {
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } {
+        let .Tuple { items } = ty else { fail cannot_write() }
+        A.write(v.0, items[0].ty, mut out)?
+        B.write(v.1, items[1].ty, mut out)?
+        C.write(v.2, items[2].ty, mut out)?
+    }
+}
+
+impl<A: ToColumn, B: ToColumn, C: ToColumn, D: ToColumn> ToColumn for (A, B, C, D) {
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } {
+        let .Tuple { items } = ty else { fail cannot_write() }
+        A.write(v.0, items[0].ty, mut out)?
+        B.write(v.1, items[1].ty, mut out)?
+        C.write(v.2, items[2].ty, mut out)?
+        D.write(v.3, items[3].ty, mut out)?
+    }
+}
+
+impl ToColumn for Date {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u16_le(v.days) }
+}
+
+impl ToColumn for Date32 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u32_le(v.days.to_u32()) }
+}
+
+impl ToColumn for DateTime {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u32_le(v.seconds) }
+}
+
+impl ToColumn for DateTimeMillis {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u64_le(v.millis.to_u64()) }
+}
+
+impl ToColumn for DateTimeMicros {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u64_le(v.micros.to_u64()) }
+}
+
+impl ToColumn for DateTimeNanos {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { out.push_u64_le(v.nanos.to_u64()) }
+}
+
+/// The precision must be the column's, because rounding would change the time.
+impl ToColumn for DateTime64 {
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } {
+        let .DateTime64 { precision, .. } = ty else { fail cannot_write() }
+        if v.precision != precision { fail bad_value("DateTime64 precision differs from its column") }
+        out.push_u64_le(v.ticks.to_u64())
+    }
+}
+
+impl ToColumn for Int128 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { push_limbs(mut out, [v.lo, v.hi.to_u64()]) }
+}
+
+impl ToColumn for UInt128 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { push_limbs(mut out, [v.lo, v.hi]) }
+}
+
+impl ToColumn for Int256 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { push_limbs(mut out, v.limbs) }
+}
+
+impl ToColumn for UInt256 {
+    @inline
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } { push_limbs(mut out, v.limbs) }
+}
+
+/// The scale must be the column's, because rounding would change the value.
+impl ToColumn for Decimal {
+    fn write(v: Self, ty: Type, mut out: std.bytes.Bytes) fails { Error } {
+        let .Decimal { precision, scale } = ty else { fail cannot_write() }
+        if v.scale != scale { fail bad_value("Decimal scale differs from its column") }
+        // The server stores a value with too many digits without complaint.
+        if v.unscaled.digit_count() > precision.to_u64() { fail bad_value("Decimal has too many digits for its column") }
+        let limbs = v.unscaled.limbs
+        match clickhouse.wire.decimal_size(precision) {
+            4 => out.push_u32_le(limbs[0].to_u32()),
+            8 => out.push_u64_le(limbs[0]),
+            16 => push_limbs(mut out, [limbs[0], limbs[1]]),
+            _ => push_limbs(mut out, limbs),
+        }
+    }
+}
+
+priv fn push_limbs(mut out: std.bytes.Bytes, limbs: [u64]) {
+    for limb in limbs { out.push_u64_le(limb) }
+}

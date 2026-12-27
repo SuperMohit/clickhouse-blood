@@ -1,0 +1,107 @@
+/// Decimals, wide integers, addresses, maps and tuples captured from ClickHouse 24.10.
+/// `tests/fixtures/wide.sql` is the query, and `wide.rowbinary` beside it holds the same bytes as `captured_wide`.
+namespace clickhouse
+
+priv fn captured_wide() -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded("130364333203643634046431323804643235360469313238047531323804693235360475323536036970340369703606")?
+    let _ = out.push_hex_decoded("6d6170706564016d026d6c0174056e616d656402746102733002667305656d7074790d446563696d616c28392c203229")?
+    let _ = out.push_hex_decoded("0e446563696d616c2831382c2036290f446563696d616c2833382c203230290e446563696d616c2837362c2031290649")?
+    let _ = out.push_hex_decoded("6e743132380755496e7431323806496e743235360755496e74323536044950763404495076360449507636124d617028")?
+    let _ = out.push_hex_decoded("537472696e672c2055496e743829294d6170284c6f7743617264696e616c69747928537472696e67292c204172726179")?
+    let _ = out.push_hex_decoded("2855496e74382929145475706c652855496e74382c20537472696e67292f5475706c652869642055496e7436342c2060")?
+    let _ = out.push_hex_decoded("6f6464205c606e616d6560204e756c6c61626c6528537472696e6729291e4172726179285475706c6528612055496e74")?
+    let _ = out.push_hex_decoded("382c20622055496e74382929144461746554696d65363428302c202755544327290e4669786564537472696e67283329")?
+    let _ = out.push_hex_decoded("134d617028537472696e672c20537472696e672997ffffff4ef330a64b9bb601ffffffffffffffffffffffffffffffff")?
+    let _ = out.push_hex_decoded("396c760ee46fcfb7cd8c80214d5eb2ad20e2f97854000000000000000000000000000000000000000000000000000080")?
+    let _ = out.push_hex_decoded("ffffffffffffffffffffffffffffffff0000000000000000000000000000000000000000000000000000000000000080")?
+    let _ = out.push_hex_decoded("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1401a8c020010db8000000000000ff00")?
+    let _ = out.push_hex_decoded("0042832900000000000000000000ffff0a0000010201610101620201016b020102070178010000000000000000016e01")?
+    let _ = out.push_hex_decoded("0102257d93650000000061620000")?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(clickhouse.Row, clickhouse.InsertRow)
+priv struct Wide {
+    d32: Decimal
+    d64: Decimal
+    d128: Decimal
+    d256: Decimal
+    i128: Int128
+    u128: UInt128
+    i256: Int256
+    u256: UInt256
+    ip4: std.sys.Ipv4Addr
+    ip6: std.sys.Ipv6Addr
+    mapped: std.sys.Ipv6Addr
+    m: Vec<(str, u8)>
+    ml: Vec<(str, Vec<u8>)>
+    t: (u8, str)
+    named: (u64, Option<str>)
+    ta: Vec<(u8, u8)>
+    s0: DateTime64
+    fs: std.bytes.Bytes
+    empty: Vec<(str, str)>
+}
+
+@derive(clickhouse.Row)
+priv struct LastOnly { fs: std.bytes.Bytes }
+
+test "wide values from a real server" {
+    let b = captured_wide()?
+    let at: u64 = 0
+    let h = Header.read(b, mut at)?
+    let d = Decoder.new<Wide>(h)?
+    let row = d.read(b, mut at)?
+    assert at == b.len()
+    assert row.d32.to_text() == "-1.05"
+    assert row.d64.to_text() == "123456789012.345678"
+    assert row.d128.to_text() == "-0.00000000000000000001"
+    assert row.d256.to_text() == "12345678901234567890123456789012345678901234567890.5"
+    assert row.i128.to_text() == "-170141183460469231731687303715884105728"
+    assert row.u128.to_text() == "340282366920938463463374607431768211455"
+    assert row.i256.to_text() == "-57896044618658097711785492504343953926634992332820282019728792003956564819968"
+    assert row.u256.to_text() == "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+    assert row.ip4.text() == "192.168.1.20"
+    assert row.ip6.text() == "2001:db8::ff00:42:8329"
+    assert row.mapped.text() == "::ffff:10.0.0.1"
+    assert row.m == [("a", 1), ("b", 2)]
+    assert row.ml == [("k", [1, 2])]
+    assert row.t == (7, "x")
+    assert row.named == (1, .Some("n"))
+    assert row.ta == [(1, 2)]
+    assert row.s0 == DateTime64 { ticks: 1704164645, precision: 0 }
+    assert row.s0.to_timestamp() is .Some(ts) && ts.ns == 1_704_164_645_000_000_000
+    assert std.bytes.eq(row.fs.view_of(), b"ab\x00")
+    assert row.empty.len() == 0
+}
+
+test "wide columns that no field wants are skipped, and a cut row can be retried" {
+    let b = captured_wide()?
+    let at: u64 = 0
+    let h = Header.read(b, mut at)?
+    check_cuts<Wide>(h, b, at)?
+    check_cuts<LastOnly>(h, b, at)?
+    for c in h.columns { clickhouse.wire.skip_value(c.ty, b, mut at)? }
+    assert at == b.len()
+}
+
+test "tuples and maps are refused when an element does not fit" {
+    assert accepts_column<Vec<(str, u8)>>(Type.parse("Array(Tuple(k String, v UInt8))")?)
+    assert !accepts_column<Vec<(str, u8)>>(Type.parse("Map(String, UInt16)")?)
+    assert !accepts_column<(u8, u8)>(Type.parse("Tuple(UInt8, UInt8, UInt8)")?)
+    assert accepts_column<(u8, u8, str)>(Type.parse("Tuple(UInt8, UInt8, String)")?)
+    assert !accepts_column<(u8, u8, str, u8)>(Type.parse("Tuple(UInt8, UInt8, String, String)")?)
+}
+
+test "wide integers as text and as 64-bit integers" {
+    assert Int256.from_i64(0).to_text() == "0"
+    assert UInt128 { hi: 0, lo: 1_000_000_000_000_000_007 }.to_text() == "1000000000000000007"
+    assert UInt128 { hi: 1, lo: 0 }.to_text() == "18446744073709551616"
+    assert Int128 { hi: -1, lo: std.u64.MAX }.to_i64() == .Some(-1)
+    assert Int128 { hi: 0, lo: std.u64.MAX }.to_i64() == .None
+    assert Int256.from_i64(std.i64.MIN).to_i64() == .Some(std.i64.MIN)
+    assert Int128 { hi: -1, lo: 5 } < Int128 { hi: 0, lo: 0 }
+    assert Decimal { unscaled: Int256.from_i64(-5), scale: 0 }.to_text() == "-5"
+    assert Decimal { unscaled: Int256.from_i64(0), scale: 2 }.to_text() == "0.00"
+}

@@ -1,0 +1,99 @@
+/// Decodes one row captured from ClickHouse 24.10.2.80. `tests/fixtures/all_types.sql` is the query,
+/// and `all_types.rowbinary` beside it holds the same bytes as `golden`.
+namespace clickhouse
+
+priv fn golden() -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded("1a0275380375313603753332037536340269380369313603693332036936340366333203663634016201730266730269")?
+    let _ = out.push_hex_decoded("64016403643332026474046474363402653803653136026e30026e31026c63036c636e0361727204617272320555496e")?
+    let _ = out.push_hex_decoded("74380655496e7431360655496e7433320655496e74363404496e743805496e74313605496e74333205496e7436340746")?
+    let _ = out.push_hex_decoded("6c6f6174333207466c6f6174363404426f6f6c06537472696e670e4669786564537472696e6728342904555549440444")?
+    let _ = out.push_hex_decoded("617465064461746533320f4461746554696d6528275554432729144461746554696d65363428332c2027555443272918")?
+    let _ = out.push_hex_decoded("456e756d3828276227203d202d322c20276127203d20312916456e756d3136282769745c277327203d20313030302910")?
+    let _ = out.push_hex_decoded("4e756c6c61626c6528537472696e6729104e756c6c61626c6528537472696e6729164c6f7743617264696e616c697479")?
+    let _ = out.push_hex_decoded("28537472696e6729204c6f7743617264696e616c697479284e756c6c61626c6528537472696e6729290d417272617928")?
+    let _ = out.push_hex_decoded("55496e7431362914417272617928417272617928537472696e672929fffffffffffffffffffffffffffffffffefffdff")?
+    let _ = out.push_hex_decoded("fffffcffffffffffffff0000c03f000000000000d0bf010668c3a96c6c6f616200007766554433221100ffeeddccbbaa")?
+    let _ = out.push_hex_decoded("99880c4dbbf1ffff257d93652edb20c88c010000fee80301000178026c63000179030100020003000301016100020162")?
+    let _ = out.push_hex_decoded("0163")?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "header from a real server" {
+    let b = golden()?
+    let at: u64 = 0
+    let h = Header.read(b, mut at)?
+    assert h.columns.len() == 26
+    assert h.columns[0].name == "u8"
+    assert h.columns[0].ty == Type.UInt8
+    assert h.columns[16].ty == Type.DateTime { timezone: "UTC" }
+    assert h.columns[17].ty == Type.DateTime64 { precision: 3, timezone: "UTC" }
+    assert h.columns[19].ty == Type.Enum16 { items: [EnumItem { name: "it's", value: 1000 }] }
+    assert h.columns[25].name == "arr2"
+}
+
+test "every value from a real server" {
+    let b = golden()?
+    let at: u64 = 0
+    let _ = Header.read(b, mut at)?
+    assert clickhouse.wire.read_u8(b, mut at)? == 255
+    assert clickhouse.wire.read_u16_le(b, mut at)? == 65535
+    assert clickhouse.wire.read_u32_le(b, mut at)? == 4294967295
+    assert clickhouse.wire.read_u64_le(b, mut at)? == 18446744073709551615
+    assert clickhouse.wire.read_i8(b, mut at)? == -1
+    assert clickhouse.wire.read_i16_le(b, mut at)? == -2
+    assert clickhouse.wire.read_i32_le(b, mut at)? == -3
+    assert clickhouse.wire.read_i64_le(b, mut at)? == -4
+    assert clickhouse.wire.read_f32_le(b, mut at)? == 1.5
+    assert clickhouse.wire.read_f64_le(b, mut at)? == -0.25
+    assert clickhouse.wire.read_bool(b, mut at)?
+    assert clickhouse.wire.read_str(b, mut at)? == "héllo"
+    assert std.bytes.eq(clickhouse.wire.read_fixed(b, mut at, 4)?, b"ab\x00\x00")
+    assert clickhouse.wire.read_uuid(b, mut at)?.to_text() == "00112233-4455-6677-8899-aabbccddeeff"
+    assert clickhouse.wire.read_u16_le(b, mut at)? == 19724
+    assert clickhouse.wire.read_i32_le(b, mut at)? == -3653
+    assert clickhouse.wire.read_u32_le(b, mut at)? == 1704164645
+    assert clickhouse.wire.read_i64_le(b, mut at)? == 1704164645678
+    assert clickhouse.wire.read_i8(b, mut at)? == -2
+    assert clickhouse.wire.read_i16_le(b, mut at)? == 1000
+    assert clickhouse.wire.read_bool(b, mut at)?
+    assert !clickhouse.wire.read_bool(b, mut at)?
+    assert clickhouse.wire.read_str(b, mut at)? == "x"
+    assert clickhouse.wire.read_str(b, mut at)? == "lc"
+    assert !clickhouse.wire.read_bool(b, mut at)?
+    assert clickhouse.wire.read_str(b, mut at)? == "y"
+    assert clickhouse.wire.read_varint(b, mut at)? == 3
+    assert clickhouse.wire.read_u16_le(b, mut at)? == 1
+    assert clickhouse.wire.read_u16_le(b, mut at)? == 2
+    assert clickhouse.wire.read_u16_le(b, mut at)? == 3
+    assert clickhouse.wire.read_varint(b, mut at)? == 3
+    assert clickhouse.wire.read_varint(b, mut at)? == 1
+    assert clickhouse.wire.read_str(b, mut at)? == "a"
+    assert clickhouse.wire.read_varint(b, mut at)? == 0
+    assert clickhouse.wire.read_varint(b, mut at)? == 2
+    assert clickhouse.wire.read_str(b, mut at)? == "b"
+    assert clickhouse.wire.read_str(b, mut at)? == "c"
+    assert at == b.len()
+}
+
+test "skipping by type lands exactly on the end" {
+    let b = golden()?
+    let at: u64 = 0
+    let h = Header.read(b, mut at)?
+    for c in h.columns { clickhouse.wire.skip_value(c.ty, b, mut at)? }
+    assert at == b.len()
+}
+
+priv fn read_all(b: [u8]) -> u64 fails { Error } {
+    let at: u64 = 0
+    let h = Header.read(b, mut at)?
+    for c in h.columns { clickhouse.wire.skip_value(c.ty, b, mut at)? }
+    at
+}
+
+test "a reply cut anywhere asks for more bytes" {
+    let b = golden()?
+    for n in 0..b.len() {
+        assert (try read_all(b.view_of()[0..n])) == Result<u64, Error>.Err(Error.Truncated)
+    }
+}

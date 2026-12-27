@@ -1,0 +1,147 @@
+namespace clickhouse
+
+@derive(clickhouse.FromColumn, clickhouse.ToColumn, Copy)
+priv enum Small { a, b }
+
+@derive(clickhouse.FromColumn, clickhouse.ToColumn, Copy)
+priv enum Large { @clickhouse.FromColumn(name: "it's") Is }
+
+/// Every column of the captured row.
+@derive(clickhouse.Row, clickhouse.InsertRow)
+priv struct Golden {
+    u8: u8
+    u16: u16
+    u32: u32
+    u64: u64
+    i8: i8
+    i16: i16
+    i32: i32
+    i64: i64
+    f32: f32
+    f64: f64
+    b: bool
+    s: std.bytes.Bytes
+    fs: std.bytes.Bytes
+    id: Uuid
+    d: Date
+    d32: Date32
+    dt: DateTime
+    dt64: DateTimeMillis
+    e8: Small
+    e16: Large
+    n0: Option<str>
+    n1: Option<str>
+    @clickhouse.Row(column: "lc") label: str
+    lcn: Option<str>
+    arr: Vec<u16>
+    arr2: Vec<Vec<str>>
+}
+
+/// The columns as the server named them, before their types are parsed.
+priv fn raw_columns(b: [u8]) -> Vec<TableColumn> fails { Error } {
+    let at: u64 = 0
+    let count = clickhouse.wire.read_varint(b, mut at)?
+    let names: Vec<str> = []
+    for _ in 0..count { names.push(clickhouse.wire.read_str(b, mut at)?) }
+    let out: Vec<TableColumn> = []
+    for name in names { out.push(TableColumn { name: name.clone(), type_name: clickhouse.wire.read_str(b, mut at)? }) }
+    out
+}
+
+/// Reads a captured reply as `T` and writes it again.
+priv fn rewritten<T: Row + InsertRow>(b: [u8]) -> std.bytes.Bytes fails { Error } {
+    let at: u64 = 0
+    let h = Header.read(b, mut at)?
+    let d = Decoder.new<T>(h)?
+    let row = d.read(b, mut at)?
+    let e = Encoder.new<T>(raw_columns(b)?)?
+    let out = std.bytes.Bytes.new()
+    e.write_header(mut out)
+    e.write(row, mut out)?
+    out
+}
+
+test "rows from a real server are written back byte for byte" {
+    let all = golden()?
+    assert std.bytes.eq(rewritten<Golden>(all)?.view_of(), all)
+    let wide = captured_wide()?
+    assert std.bytes.eq(rewritten<Wide>(wide)?.view_of(), wide)
+    let dates = captured_dates()?
+    assert std.bytes.eq(rewritten<Dates>(dates)?.view_of(), dates)
+}
+
+@derive(clickhouse.Row, clickhouse.InsertRow)
+priv struct Priced { id: u64, price: Decimal, at: DateTime64, code: std.bytes.Bytes }
+
+priv fn table(pairs: [(str, str)]) -> Vec<TableColumn> {
+    let out: Vec<TableColumn> = []
+    for p in pairs { out.push(TableColumn { name: p.0.clone(), type_name: p.1.clone() }) }
+    out
+}
+
+priv fn priced(price: i64, scale: u8, precision: u8, code: str) -> Priced {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(code)
+    Priced { id: 1, price: Decimal { unscaled: Int256.from_i64(price), scale }, at: DateTime64 { ticks: 1, precision }, code: raw }
+}
+
+test "a value its column cannot hold is refused, and leaves nothing behind" {
+    let e = Encoder.new<Priced>(table([("id", "UInt64"), ("price", "Decimal(4, 2)"), ("at", "DateTime64(2)"), ("code", "FixedString(3)")]))?
+    let out = std.bytes.Bytes.new()
+    e.write(priced(-9999, 2, 2, "ab"), mut out)?
+    let good = out.len()
+    assert good == 8 + 4 + 8 + 3
+    for bad in [priced(10000, 2, 2, "a"), priced(-10000, 2, 2, "a"), priced(1, 3, 2, "a"), priced(1, 1, 2, "a"), priced(1, 2, 3, "a"), priced(1, 2, 2, "abcd")] {
+        assert (try e.write(bad, mut out)).err() is .Some(Error.BadValue { .. })
+        assert out.len() == good
+    }
+}
+
+test "a type spread over lines is sent back on one" {
+    let e = try Encoder.new<Paired>(table([("pair", "Tuple(\n    a UInt64,\n    b Tuple(\n        c Enum8('x,  y\\n(' = 1),\n        d String))")]))
+    assert e.err() is .Some(Error.ColumnType { .. })
+    let ok = Encoder.new<Paired>(table([("pair", "Tuple(\n    a UInt64,\n    `b  c` String)")]))?
+    let out = std.bytes.Bytes.new()
+    ok.write_header(mut out)
+    assert raw_columns(out.view_of())? == table([("pair", "Tuple(a UInt64, `b  c` String)")])
+    assert one_line("Tuple(\n    a UInt64,\n    b Tuple(\n        c Enum8('x,  y\\n(' = 1),\n        d String))")
+        == "Tuple(a UInt64, b Tuple(c Enum8('x,  y\\n(' = 1), d String))"
+}
+
+@derive(clickhouse.Row, clickhouse.InsertRow)
+priv struct Paired { pair: (u64, str) }
+
+test "a decimal's halves are written lowest first" {
+    let ty = Type.Decimal { precision: 38, scale: 0 }
+    let d = Decimal { unscaled: Int256 { limbs: [1, 2, 0, 0] }, scale: 0 }
+    let out = std.bytes.Bytes.new()
+    Decimal.write(d, ty, mut out)?
+    let at: u64 = 0
+    assert Decimal.read(ty, out.view_of(), mut at)? == d
+    assert at == 16 && out.len() == 16
+}
+
+test "decimal digits are counted past 64 bits" {
+    assert Int256.from_i64(0).digit_count() == 1
+    assert Int256.from_i64(-9).digit_count() == 1
+    assert Int256.from_i64(10).digit_count() == 2
+    assert Int256.from_i64(std.i64.MIN).digit_count() == 19
+    assert Int256 { limbs: [std.u64.MAX, 0, 0, 0] }.digit_count() == 20
+    assert Int256 { limbs: [0, 1, 0, 0] }.digit_count() == 20
+    assert Int256 { limbs: [0, 0, 0, 1 << 63] }.digit_count() == 77
+}
+
+test "a table is matched by name, and other columns may be of any type" {
+    let columns = table([("odd", "AggregateFunction(sum, UInt8)"), ("score", "Nullable(Int32)"), ("name", "LowCardinality(String)"), ("id", "UInt64")])
+    let e = Encoder.new<User>(columns)?
+    assert e.column_names() == ["id", "name", "score"]
+    let out = std.bytes.Bytes.new()
+    e.write_header(mut out)
+    assert raw_columns(out.view_of())? == table([("id", "UInt64"), ("name", "LowCardinality(String)"), ("score", "Nullable(Int32)")])
+    columns[2].type_name = "AggregateFunction(sum, UInt8)"
+    assert (try Encoder.new<User>(columns)).err() is .Some(Error.UnsupportedType { .. })
+    columns[2].type_name = "UInt8"
+    assert (try Encoder.new<User>(columns)).err() is .Some(Error.ColumnType { .. })
+    columns[2].name = "nom"
+    assert (try Encoder.new<User>(columns)).err() == .Some(Error.MissingColumn { name: "name" })
+}

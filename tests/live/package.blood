@@ -1,0 +1,11 @@
+/// Checks the client against a real server: see README.md for how to start one.
+Package {
+    name: "live"
+    entry: "live.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env, .Tty]
+    deps: [
+        Dep { name: "clickhouse", caps: [] }
+        Dep { name: "clickhouse.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

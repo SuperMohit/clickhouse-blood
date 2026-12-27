@@ -1,0 +1,103 @@
+/// Encoding structs as rows to insert, with `@derive(clickhouse.Row, clickhouse.InsertRow)`.
+namespace clickhouse
+
+/// A struct that can be inserted. It must also be a `Row`, which decides each field's column, so one
+/// struct reads and writes the same columns.
+@deriver(clickhouse.derive_insert_row, uses: [clickhouse.internal.write_field])
+pub trait InsertRow {
+    /// Appends every field in order. Field `i` goes into a column of type `types[i]`.
+    fn write_fields(row: Self, types: [Type], mut out: std.bytes.Bytes) fails { Error }
+}
+
+/// Appends field `i` of a row; see `InsertRow.write_fields`.
+@inline
+pub fn clickhouse.internal.write_field<T: ToColumn>(value: T, types: [Type], mut out: std.bytes.Bytes, i: u64) fails { Error } {
+    T.write(value, types[i], mut out)?
+}
+
+/// A table's column, as `DESCRIBE TABLE` gives it.
+@derive(Eq, Show)
+pub struct TableColumn { pub name: str, pub type_name: str }
+
+/// Writes rows of `T` for one table as `RowBinaryWithNamesAndTypes`.
+pub struct Encoder<T> {
+    /// The table's column for each field, in field order.
+    priv columns: Vec<TableColumn>
+    /// The layout of each field's column.
+    priv types: Vec<Type>
+}
+
+/// Matches the fields of `T` to the columns of a table by name. Columns that no field names are left
+/// for the server to fill with their defaults. Fails `MissingColumn`, `ColumnType` or `UnsupportedType`.
+pub fn Encoder.new<T: Row>(table: Vec<TableColumn>) -> Encoder<T> fails { Error } {
+    let known: Vec<Column> = []
+    let type_names: Vec<str> = []
+    let unknown: Vec<Error> = []
+    let unknown_names: Vec<str> = []
+    for i in 0..table.len() {
+        let type_name = one_line(table[i].type_name)
+        match try Type.parse(type_name) {
+            .Ok(ty) => {
+                known.push(Column { name: table[i].name.clone(), ty })
+                type_names.push(type_name)
+            },
+            // Only a problem if a field wants this column.
+            .Err(err) => {
+                unknown.push(err)
+                unknown_names.push(table[i].name.clone())
+            },
+        }
+    }
+    let h = Header { columns: known }
+    let fields = T.find_columns(h) catch {
+        err => {
+            if err is .MissingColumn { name } {
+                for i in 0..unknown.len() {
+                    if unknown_names[i] == name { fail unknown[i].clone() }
+                }
+            }
+            fail err
+        },
+    }
+    Encoder {
+        columns: [TableColumn { name: h.columns[i].name.clone(), type_name: type_names[i].clone() } for i in fields],
+        types: [h.columns[i].ty.layout() for i in fields],
+    }
+}
+
+/// `DESCRIBE` spreads long types over lines, but the server compares the header with the plain form.
+/// Newlines inside names are escaped, so every real one is layout.
+priv fn one_line(type_name: str) -> str {
+    let out = ""
+    for line in type_name.split("\n") {
+        if out == "" {
+            out.push(line)
+        } else {
+            if out.ends_with(",") { out.push(" ") }
+            out.push(line.trim_start())
+        }
+    }
+    out
+}
+
+/// The names of the columns to insert into, in the order values are written.
+pub fn Encoder.column_names<T>(e: Encoder<T>) -> Vec<str> { [c.name.clone() for c in e.columns] }
+
+/// Appends the names and types that must come before the first row.
+pub fn Encoder.write_header<T>(e: Encoder<T>, mut out: std.bytes.Bytes) {
+    clickhouse.wire.write_varint(mut out, e.columns.len())
+    for c in e.columns { clickhouse.wire.write_bytes(mut out, c.name) }
+    // The server insists on the table's exact type, including any `LowCardinality`.
+    for c in e.columns { clickhouse.wire.write_bytes(mut out, c.type_name) }
+}
+
+/// Appends one row. On failure `out` is left as it was.
+pub fn Encoder.write<T: InsertRow>(e: Encoder<T>, row: T, mut out: std.bytes.Bytes) fails { Error } {
+    let before = out.len()
+    T.write_fields(row, e.types.view_of(), mut out) catch {
+        err => {
+            out.truncate(before)
+            fail err
+        },
+    }
+}

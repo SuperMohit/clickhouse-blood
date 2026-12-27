@@ -1,0 +1,199 @@
+/// Queries over ClickHouse's HTTP interface, with whole replies held in memory. See `open_stream` and
+/// `for_each` for results that are too large for that.
+///
+/// Every function needs an `http.Client`. Blood's refuses plain HTTP and private addresses unless
+/// `allow_http` and `allow_private_ips` are turned on. The password is sent as a header, so plain
+/// HTTP shows it to the network: use that only for a local or trusted server.
+namespace clickhouse.http
+
+/// Where the server is and who is asking.
+pub struct Config {
+    /// The server's address, such as `http://127.0.0.1:8123`, without a query string.
+    pub url: str
+    pub user: str = "default"
+    pub password: str = ""
+    /// The server picks the user's default database when this is empty.
+    pub database: str = ""
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default()
+    /// Used instead of `timeout` for streams, which have no limit on their total time.
+    pub stream_timeout: http.ClientTimeout = http.ClientTimeout.streaming()
+    /// The largest reply to accept. For a stream, the largest single row.
+    pub max_reply_bytes: u64 = 67_108_864
+}
+
+/// One SQL statement, its parameters and its settings.
+pub struct Query {
+    pub sql: str
+    priv params: Vec<(str, str)>
+    priv settings: Vec<(str, str)>
+}
+
+pub fn Query.new(sql: str) -> Query { Query { sql: sql.clone(), params: [], settings: [] } }
+
+/// Sets the value of `{name:Type}` in the SQL. It travels apart from the SQL, so it cannot change
+/// what the statement does. Write numbers as text, and arrays as ClickHouse does: `[1, 2]`.
+pub fn Query.with_param(move q: Query, name: str, value: str) -> Query {
+    q.params.push((name.clone(), escape_param(value)))
+    q
+}
+
+/// Sets `{name:Nullable(Type)}` to `NULL`.
+pub fn Query.with_null_param(move q: Query, name: str) -> Query {
+    q.params.push((name.clone(), "\\N"))
+    q
+}
+
+/// Sets a ClickHouse setting for this statement, such as `max_execution_time`.
+pub fn Query.with_setting(move q: Query, name: str, value: str) -> Query {
+    q.settings.push((name.clone(), value.clone()))
+    q
+}
+
+/// Runs `q` and returns every row.
+pub fn fetch_all<T: clickhouse.Row>(c: Config, q: Query) -> Vec<T> needs { http.Client } fails { Error } {
+    decode_rows<T>(send(c, q)?)?
+}
+
+/// Runs `q` and returns its only row. Fails `NoRows` or `TooManyRows` when there is not exactly one.
+pub fn fetch_one<T: clickhouse.Row>(c: Config, q: Query) -> T needs { http.Client } fails { Error } {
+    let .Some(row) = fetch_optional<T>(c, q)? else { fail Error.NoRows }
+    row
+}
+
+/// Runs `q` and returns its row, if it has one. Fails `TooManyRows` when there are more.
+pub fn fetch_optional<T: clickhouse.Row>(c: Config, q: Query) -> Option<T> needs { http.Client } fails { Error } {
+    let rows = fetch_all<T>(c, q)?
+    if rows.len() > 1 { fail Error.TooManyRows }
+    (try rows.pop()).ok()
+}
+
+/// Runs a statement that returns no rows, such as `CREATE TABLE`, and waits for it to finish.
+pub fn execute(c: Config, q: Query) needs { http.Client } fails { Error } {
+    let _ = send(c, q)?
+}
+
+priv const FORMAT: str = "RowBinaryWithNamesAndTypes"
+priv const FORMAT_HEADER: str = "X-ClickHouse-Format"
+priv const CODE_HEADER: str = "X-ClickHouse-Exception-Code"
+
+/// Whether the reply starts only when the query has finished.
+@derive(Copy, Eq)
+priv enum Delivery { Buffered, Streamed }
+
+/// The server reads parameters as tab-separated text, where a backslash starts an escape.
+priv fn escape_param(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let raw: [u8] = value
+    for c in raw {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            0 => out.push_str("\\0"),
+            _ => out.push_byte(c),
+        }
+    }
+    // Only whole ASCII bytes were replaced, so the text is still UTF-8.
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_pair(mut url: str, name: str, value: str) {
+    url.push("&")
+    std.enc.push_percent(mut url, name, .Component)
+    url.push("=")
+    std.enc.push_percent(mut url, value, .Component)
+}
+
+priv fn request_url(c: Config, q: Query, how: Delivery) -> str fails { Error } {
+    if c.url.contains("?") || c.url.contains("#") {
+        fail Error.Usage { detail: "Config.url must not have a query string or fragment" }
+    }
+    let url = c.url.clone()
+    if !url.ends_with("/") { url.push("/") }
+    url.push("?")
+    // With `wait_end_of_query` a statement that fails midway gives an error status. Without it the
+    // server has already sent `200` and appends the error to the rows: see `classify`.
+    if how == .Buffered { url.push("wait_end_of_query=1&") }
+    url.push("default_format=")
+    url.push(FORMAT)
+    for s in q.settings {
+        if s.0 == "wait_end_of_query" || s.0 == "default_format" {
+            fail Error.Usage { detail: "the setting ${s.0} is chosen by this client" }
+        }
+        push_pair(mut url, s.0, s.1)
+    }
+    for p in q.params { push_pair(mut url, "param_".concat(p.0), p.1) }
+    url
+}
+
+priv fn build_request(c: Config, q: Query, how: Delivery) -> http.ClientRequest fails { Error } {
+    let req = http.ClientRequest.post(request_url(c, q, how)?)
+        .with_text_body(q.sql)
+        .with_timeout(if how == .Buffered { c.timeout } else { c.stream_timeout })
+        .with_max_response_bytes(if how == .Buffered { c.max_reply_bytes } else { std.u64.MAX })
+    try {
+        req = req.with_header("X-ClickHouse-User", c.user)?
+        if c.password != "" { req = req.with_header("X-ClickHouse-Key", c.password)? }
+        if c.database != "" { req = req.with_header("X-ClickHouse-Database", c.database)? }
+        req
+    } catch {
+        _ => fail Error.Usage { detail: "the user, password or database has a character that headers cannot hold" },
+    }
+}
+
+/// Sends `q` and returns the reply once the server says that it succeeded.
+priv fn send(c: Config, q: Query) -> http.ClientResponse needs { http.Client } fails { Error } {
+    send_request(build_request(c, q, .Buffered)?)?
+}
+
+priv fn send_request(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let reply = http.Client.execute(req) catch { err => fail from_client(err) }
+    if reply.is_ok() && !reply.headers.contains(CODE_HEADER) { return reply }
+    fail server_error(reply.status, reply.headers, reply.bytes())
+}
+
+/// Leaves out the request's address, which contains the query's parameters.
+priv fn from_client(err: http.ClientError) -> Error {
+    match err {
+        http.ClientError.Request { kind, .. } => Error.Transport { kind: kind.clone() },
+        http.ClientError.Response { kind, .. } => Error.Reply { kind: kind.clone() },
+    }
+}
+
+priv fn server_error(status: u16, headers: http.ClientHeaders, body: [u8]) -> Error {
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(body)
+    Error.Server {
+        status,
+        code: parse_code(headers.get(CODE_HEADER) ?? ""),
+        message: std.bytes.Bytes.into_str_lossy(move text).trim().clone(),
+    }
+}
+
+priv fn parse_code(text: str) -> u32 {
+    let raw: [u8] = text
+    if raw.len() == 0 || raw.len() > 9 { return 0 }
+    let out: u32 = 0
+    for c in raw {
+        if c < '0' || c > '9' { return 0 }
+        out = out * 10 + (c - '0').to_u32()
+    }
+    out
+}
+
+priv fn decode_rows<T: clickhouse.Row>(reply: http.ClientResponse) -> Vec<T> fails { Error } {
+    let format = reply.header(FORMAT_HEADER) ?? ""
+    if format != FORMAT { fail Error.WrongFormat { found: format } }
+    let b = reply.bytes()
+    let at: u64 = 0
+    let rows: Vec<T> = []
+    try {
+        let header = clickhouse.Header.read(b, mut at)?
+        let decoder = clickhouse.Decoder.new<T>(header)?
+        while at < b.len() { rows.push(decoder.read(b, mut at)?) }
+    } catch {
+        err => fail Error.Decode { row: rows.len(), err },
+    }
+    rows
+}

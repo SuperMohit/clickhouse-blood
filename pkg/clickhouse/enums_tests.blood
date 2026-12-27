@@ -1,0 +1,61 @@
+namespace clickhouse
+
+@derive(clickhouse.FromColumn, clickhouse.ToColumn, Copy, Eq, Show)
+priv enum Status {
+    Active
+    @clickhouse.FromColumn(name: "on 'hold'") OnHold
+    Gone
+}
+
+@derive(clickhouse.Row, clickhouse.InsertRow)
+priv struct Tracked { now: Status, before: Option<Status>, all: Vec<Status> }
+
+priv const E8: str = "Enum8('on \\'hold\\'' = -2, 'Active' = 7)"
+priv const E16: str = "Enum16('Active' = 7, 'on \\'hold\\'' = -300)"
+
+test "an enum is matched by name, whatever its numbers" {
+    let t8 = Type.parse(E8)?
+    let t16 = Type.parse(E16)?
+    let at: u64 = 0
+    assert Status.read(t8, b"\xfe", mut at)? == Status.OnHold
+    at = 0
+    assert Status.read(t16, b"\xd4\xfe", mut at)? == Status.OnHold
+    let out = std.bytes.Bytes.new()
+    Status.write(Status.OnHold, t8, mut out)?
+    Status.write(Status.OnHold, t16, mut out)?
+    Status.write(Status.Active, t16, mut out)?
+    assert std.bytes.eq(out.view_of(), b"\xfe\xd4\xfe\x07\x00")
+}
+
+test "an enum column fits only when every one of its names has a variant" {
+    assert accepts_column<Status>(Type.parse(E8)?)
+    assert accepts_column<Option<Status>>(Type.parse("Nullable($E16)")?)
+    assert !accepts_column<Status>(Type.parse("Enum8('Active' = 1, 'New' = 2)")?)
+    assert !accepts_column<Status>(Type.parse("Enum8('OnHold' = 1)")?)
+    assert !accepts_column<Status>(Type.parse("Int8")?)
+    assert !accepts_column<Status>(Type.parse("String")?)
+}
+
+test "a number or a variant that the column does not have is refused" {
+    let ty = Type.parse(E8)?
+    let at: u64 = 0
+    assert (try Status.read(ty, b"\x09", mut at)).err() is .Some(Error.Malformed { .. })
+    at = 0
+    assert (try Status.read(Type.parse(E16)?, b"\x07", mut at)).err() == .Some(Error.Truncated)
+    let out = std.bytes.Bytes.new()
+    assert (try Status.write(Status.Gone, ty, mut out)).err() is .Some(Error.BadValue { .. })
+}
+
+test "enums inside other types are written and read back" {
+    let e = Encoder.new<Tracked>(table([("now", E8), ("before", "Nullable($E16)"), ("all", "Array($E8)")]))?
+    let out = std.bytes.Bytes.new()
+    e.write_header(mut out)
+    e.write(Tracked { now: Status.Active, before: .Some(Status.OnHold), all: [Status.OnHold, Status.Active] }, mut out)?
+    let at: u64 = 0
+    let h = Header.read(out.view_of(), mut at)?
+    let d = Decoder.new<Tracked>(h)?
+    let row = d.read(out.view_of(), mut at)?
+    assert at == out.len()
+    assert row.now == Status.Active && row.before == .Some(Status.OnHold)
+    assert row.all == [Status.OnHold, Status.Active]
+}

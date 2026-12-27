@@ -1,0 +1,211 @@
+/// How a Blood type reads itself from a column, and which ClickHouse types it accepts.
+///
+/// Nothing converts: each type accepts only the ClickHouse type that holds exactly its values.
+namespace clickhouse
+
+/// A type that a row field can have. Implement it for your own types to read other columns.
+///
+/// Both functions get the column's `Type.layout`, so they never see `LowCardinality`, and see a
+/// `Map` as an `Array` of two-element `Tuple`s.
+///
+/// Derive it for an enum without payloads to read `Enum8` and `Enum16` columns by name.
+@deriver(clickhouse.derive_enum_from_column, attrs: clickhouse.EnumAttrs, uses: [clickhouse.internal.enum_accepts, clickhouse.internal.read_enum, clickhouse.internal.unknown_enum])
+pub trait FromColumn {
+    /// Whether every value of a `ty` column can be read as `Self`. Runs once per query.
+    fn accepts(ty: Type) -> bool
+    /// Reads one value of a type that `accepts` allowed, and moves `at` past it. It must use at least
+    /// one byte, and fail `Truncated` when the value is incomplete.
+    fn read(ty: Type, b: [u8], mut at: u64) -> Self from {} fails { Error }
+}
+
+/// Whether `T` can read a `ty` column.
+pub fn accepts_column<T: FromColumn>(ty: Type) -> bool { T.accepts(ty.layout()) }
+
+/// The failure for `read` being given a type that `accepts` refuses.
+@cold
+priv fn not_accepted() -> Error { Error.Malformed { detail: "the field type does not accept this column type" } }
+
+impl FromColumn for bool {
+    fn accepts(ty: Type) -> bool { ty is .Bool }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> bool fails { Error } { clickhouse.wire.read_bool(b, mut at)? }
+}
+
+impl FromColumn for u8 {
+    fn accepts(ty: Type) -> bool { ty is .UInt8 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> u8 fails { Error } { clickhouse.wire.read_u8(b, mut at)? }
+}
+
+impl FromColumn for u16 {
+    fn accepts(ty: Type) -> bool { ty is .UInt16 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> u16 fails { Error } { clickhouse.wire.read_u16_le(b, mut at)? }
+}
+
+impl FromColumn for u32 {
+    fn accepts(ty: Type) -> bool { ty is .UInt32 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> u32 fails { Error } { clickhouse.wire.read_u32_le(b, mut at)? }
+}
+
+impl FromColumn for u64 {
+    fn accepts(ty: Type) -> bool { ty is .UInt64 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> u64 fails { Error } { clickhouse.wire.read_u64_le(b, mut at)? }
+}
+
+impl FromColumn for i8 {
+    fn accepts(ty: Type) -> bool { ty is .Int8 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> i8 fails { Error } { clickhouse.wire.read_i8(b, mut at)? }
+}
+
+impl FromColumn for i16 {
+    fn accepts(ty: Type) -> bool { ty is .Int16 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> i16 fails { Error } { clickhouse.wire.read_i16_le(b, mut at)? }
+}
+
+impl FromColumn for i32 {
+    fn accepts(ty: Type) -> bool { ty is .Int32 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> i32 fails { Error } { clickhouse.wire.read_i32_le(b, mut at)? }
+}
+
+impl FromColumn for i64 {
+    fn accepts(ty: Type) -> bool { ty is .Int64 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> i64 fails { Error } { clickhouse.wire.read_i64_le(b, mut at)? }
+}
+
+impl FromColumn for f32 {
+    fn accepts(ty: Type) -> bool { ty is .Float32 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> f32 fails { Error } { clickhouse.wire.read_f32_le(b, mut at)? }
+}
+
+impl FromColumn for f64 {
+    fn accepts(ty: Type) -> bool { ty is .Float64 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> f64 fails { Error } { clickhouse.wire.read_f64_le(b, mut at)? }
+}
+
+impl FromColumn for Uuid {
+    fn accepts(ty: Type) -> bool { ty is .Uuid }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> Uuid fails { Error } { clickhouse.wire.read_uuid(b, mut at)? }
+}
+
+/// Reads a `String` that must be UTF-8. Use `std.bytes.Bytes` for one that may not be.
+impl FromColumn for str {
+    fn accepts(ty: Type) -> bool { ty is .String }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> str fails { Error } { clickhouse.wire.read_str(b, mut at)? }
+}
+
+/// Copies the bytes of a `String` or `FixedString`, whatever they are, including zero padding.
+impl FromColumn for std.bytes.Bytes {
+    fn accepts(ty: Type) -> bool { ty is .String | .FixedString { .. } }
+    fn read(ty: Type, b: [u8], mut at: u64) -> std.bytes.Bytes fails { Error } {
+        let raw = match ty {
+            .FixedString { len } => clickhouse.wire.read_fixed(b, mut at, len)?,
+            _ => clickhouse.wire.read_bytes(b, mut at)?,
+        }
+        std.bytes.Bytes.from_vec(raw.to_vec())
+    }
+}
+
+/// Reads a `Nullable`, and only that: a column that cannot be `NULL` needs no `Option`.
+impl<T: FromColumn> FromColumn for Option<T> {
+    fn accepts(ty: Type) -> bool {
+        match ty {
+            .Nullable { inner } => T.accepts(inner.view()),
+            _ => false,
+        }
+    }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> Option<T> fails { Error } {
+        let .Nullable { inner } = ty else { fail not_accepted() }
+        if clickhouse.wire.read_bool(b, mut at)? { return .None }
+        .Some(T.read(inner.view(), b, mut at)?)
+    }
+}
+
+/// Reads an `Array`, so `Vec<u8>` is an `Array(UInt8)` and not a `String`. `Vec<(K, V)>` reads a
+/// `Map(K, V)`, in order and with any repeated keys, which ClickHouse allows.
+impl<T: FromColumn> FromColumn for Vec<T> {
+    fn accepts(ty: Type) -> bool {
+        match ty {
+            .Array { inner } => T.accepts(inner.view()),
+            _ => false,
+        }
+    }
+    fn read(ty: Type, b: [u8], mut at: u64) -> Vec<T> fails { Error } {
+        let .Array { inner } = ty else { fail not_accepted() }
+        let count = clickhouse.wire.read_varint(b, mut at)?
+        // Every item takes at least one byte, so a corrupt count cannot reserve more than `b` allows.
+        if count > b.len() - at { fail Error.Truncated }
+        let out: Vec<T> = Vec.with_capacity(count)
+        for _ in 0..count { out.push(T.read(inner.view(), b, mut at)?) }
+        out
+    }
+}
+
+impl FromColumn for std.sys.Ipv4Addr {
+    fn accepts(ty: Type) -> bool { ty is .Ipv4 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> std.sys.Ipv4Addr fails { Error } {
+        std.sys.Ipv4Addr.from_bits(clickhouse.wire.read_u32_le(b, mut at)?)
+    }
+}
+
+/// An IPv4 address stored in an `IPv6` column arrives as `::ffff:a.b.c.d`.
+impl FromColumn for std.sys.Ipv6Addr {
+    fn accepts(ty: Type) -> bool { ty is .Ipv6 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> std.sys.Ipv6Addr fails { Error } {
+        let raw = clickhouse.wire.read_fixed(b, mut at, 16)?
+        std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(raw, 0), lo: std.bytes.load_u64_be(raw, 8) }
+    }
+}
+
+/// Reads a `Tuple` by position; element names are ignored.
+impl<A: FromColumn, B: FromColumn> FromColumn for (A, B) {
+    fn accepts(ty: Type) -> bool {
+        match ty {
+            .Tuple { items } => items.len() == 2 && A.accepts(items[0].ty) && B.accepts(items[1].ty),
+            _ => false,
+        }
+    }
+    fn read(ty: Type, b: [u8], mut at: u64) -> (A, B) fails { Error } {
+        let .Tuple { items } = ty else { fail not_accepted() }
+        (A.read(items[0].ty, b, mut at)?, B.read(items[1].ty, b, mut at)?)
+    }
+}
+
+impl<A: FromColumn, B: FromColumn, C: FromColumn> FromColumn for (A, B, C) {
+    fn accepts(ty: Type) -> bool {
+        match ty {
+            .Tuple { items } => items.len() == 3 && A.accepts(items[0].ty) && B.accepts(items[1].ty) && C.accepts(items[2].ty),
+            _ => false,
+        }
+    }
+    fn read(ty: Type, b: [u8], mut at: u64) -> (A, B, C) fails { Error } {
+        let .Tuple { items } = ty else { fail not_accepted() }
+        (A.read(items[0].ty, b, mut at)?, B.read(items[1].ty, b, mut at)?, C.read(items[2].ty, b, mut at)?)
+    }
+}
+
+impl<A: FromColumn, B: FromColumn, C: FromColumn, D: FromColumn> FromColumn for (A, B, C, D) {
+    fn accepts(ty: Type) -> bool {
+        match ty {
+            .Tuple { items } => items.len() == 4 && A.accepts(items[0].ty) && B.accepts(items[1].ty) && C.accepts(items[2].ty) && D.accepts(items[3].ty),
+            _ => false,
+        }
+    }
+    fn read(ty: Type, b: [u8], mut at: u64) -> (A, B, C, D) fails { Error } {
+        let .Tuple { items } = ty else { fail not_accepted() }
+        (A.read(items[0].ty, b, mut at)?, B.read(items[1].ty, b, mut at)?, C.read(items[2].ty, b, mut at)?, D.read(items[3].ty, b, mut at)?)
+    }
+}

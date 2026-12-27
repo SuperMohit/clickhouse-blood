@@ -1,0 +1,163 @@
+/// Values whose type is only known when they arrive: `Variant`, `Dynamic` and `JSON` columns.
+namespace clickhouse
+
+/// Deepest nesting of `Dynamic` and `JSON` values inside each other, so hostile data cannot exhaust
+/// the stack.
+pub const MAX_VALUE_DEPTH: u64 = 32
+
+/// One value of any type. As a row field it reads every column type, but it allocates and has to be
+/// matched on, so give a column whose type is known its own field type.
+///
+/// Sizes are widened without loss: every signed integer to 64 bits is `Int`, for example.
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    UInt { value: u64 }
+    Int128 { value: Int128 }
+    UInt128 { value: UInt128 }
+    Int256 { value: Int256 }
+    UInt256 { value: UInt256 }
+    Float { value: f64 }
+    Decimal { value: Decimal }
+    /// A `String` that is UTF-8, or the name of an enum's value.
+    Text { value: str }
+    /// A `String` that is not UTF-8, or any `FixedString`.
+    Bytes { value: Vec<u8> }
+    Uuid { value: Uuid }
+    Ipv4 { value: std.sys.Ipv4Addr }
+    Ipv6 { value: std.sys.Ipv6Addr }
+    Date { value: Date }
+    Date32 { value: Date32 }
+    DateTime { value: DateTime }
+    DateTime64 { value: DateTime64 }
+    /// An `Array`, or a `Map` as an array of two-element tuples.
+    Array { items: Vec<Value> }
+    Tuple { items: Vec<Value> }
+    Json { value: Json }
+}
+
+/// A `JSON` value as the server stores it: one entry for each path that leads to something other than
+/// an object, such as `a.b`. Paths whose value is `null` are absent, unless the column gives them a type.
+///
+/// For the original text, select `toString(column)` into a `str` field.
+@derive(Eq, Show)
+pub struct Json { pub paths: Vec<JsonPath> }
+
+@derive(Eq, Show)
+pub struct JsonPath { pub path: str, pub value: Value }
+
+/// The value at `path`, such as `user.address.city`.
+pub fn Json.get(j: Json, path: str) -> Option<view Value> from { j } {
+    for i in 0..j.paths.len() {
+        if j.paths[i].path == path { return .Some(j.paths[i].value) }
+    }
+    .None
+}
+
+impl FromColumn for Value {
+    fn accepts(ty: Type) -> bool { true }
+    fn read(ty: Type, b: [u8], mut at: u64) -> Value fails { Error } { read_value(ty, b, mut at, 0)? }
+}
+
+impl FromColumn for Json {
+    fn accepts(ty: Type) -> bool { ty is .Json { .. } }
+    fn read(ty: Type, b: [u8], mut at: u64) -> Json fails { Error } {
+        let .Json { paths } = ty else { fail not_accepted() }
+        read_json(paths, b, mut at, 0)?
+    }
+}
+
+priv fn read_json(typed: Vec<TupleItem>, b: [u8], mut at: u64, depth: u64) -> Json fails { Error } {
+    let paths: Vec<JsonPath> = []
+    for _ in 0..clickhouse.wire.read_varint(b, mut at)? {
+        let path = clickhouse.wire.read_str(b, mut at)?
+        let value = match json_path_type(typed, path) {
+            .Some(ty) => read_value(ty, b, mut at, depth + 1)?,
+            .None => read_value(Type.Dynamic, b, mut at, depth + 1)?,
+        }
+        paths.push(JsonPath { path, value })
+    }
+    Json { paths }
+}
+
+/// The type a `JSON` column declares for `path`. Values at every other path are `Dynamic`.
+pub fn json_path_type(typed: Vec<TupleItem>, path: [u8]) -> Option<view Type> from { typed } {
+    for i in 0..typed.len() {
+        if std.bytes.eq(typed[i].name, path) { return .Some(typed[i].ty) }
+    }
+    .None
+}
+
+priv fn enum_name(items: Vec<EnumItem>, value: i16) -> Value fails { Error } {
+    for item in items {
+        if item.value == value { return .Text { value: item.name.clone() } }
+    }
+    fail Error.Malformed { detail: "enum number has no name" }
+}
+
+/// Reads a value of any type. `depth` counts the `Dynamic` and `JSON` values around it.
+priv fn read_value(ty: Type, b: [u8], mut at: u64, depth: u64) -> Value fails { Error } {
+    if depth >= MAX_VALUE_DEPTH { fail Error.Malformed { detail: "value is nested too deeply" } }
+    match ty {
+        .Nothing => fail Error.Malformed { detail: "Nothing has no values" },
+        .Bool => .Bool { value: clickhouse.wire.read_bool(b, mut at)? },
+        .Int8 => .Int { value: clickhouse.wire.read_i8(b, mut at)?.to_i64() },
+        .Int16 => .Int { value: clickhouse.wire.read_i16_le(b, mut at)?.to_i64() },
+        .Int32 => .Int { value: clickhouse.wire.read_i32_le(b, mut at)?.to_i64() },
+        .Int64 => .Int { value: clickhouse.wire.read_i64_le(b, mut at)? },
+        .UInt8 => .UInt { value: clickhouse.wire.read_u8(b, mut at)?.to_u64() },
+        .UInt16 => .UInt { value: clickhouse.wire.read_u16_le(b, mut at)?.to_u64() },
+        .UInt32 => .UInt { value: clickhouse.wire.read_u32_le(b, mut at)?.to_u64() },
+        .UInt64 => .UInt { value: clickhouse.wire.read_u64_le(b, mut at)? },
+        .Int128 => .Int128 { value: Int128.read(ty, b, mut at)? },
+        .UInt128 => .UInt128 { value: UInt128.read(ty, b, mut at)? },
+        .Int256 => .Int256 { value: Int256.read(ty, b, mut at)? },
+        .UInt256 => .UInt256 { value: UInt256.read(ty, b, mut at)? },
+        .Float32 => .Float { value: clickhouse.wire.read_f32_le(b, mut at)?.to_f64() },
+        .Float64 => .Float { value: clickhouse.wire.read_f64_le(b, mut at)? },
+        .Decimal { .. } => .Decimal { value: Decimal.read(ty, b, mut at)? },
+        .String => {
+            let raw = clickhouse.wire.read_bytes(b, mut at)?
+            match try std.text.from_utf8_slice(raw) {
+                .Ok(text) => .Text { value: text },
+                .Err(_) => .Bytes { value: raw.to_vec() },
+            }
+        },
+        .FixedString { len } => .Bytes { value: clickhouse.wire.read_fixed(b, mut at, len)?.to_vec() },
+        .Uuid => .Uuid { value: clickhouse.wire.read_uuid(b, mut at)? },
+        .Ipv4 => .Ipv4 { value: std.sys.Ipv4Addr.read(ty, b, mut at)? },
+        .Ipv6 => .Ipv6 { value: std.sys.Ipv6Addr.read(ty, b, mut at)? },
+        .Date => .Date { value: Date.read(ty, b, mut at)? },
+        .Date32 => .Date32 { value: Date32.read(ty, b, mut at)? },
+        .DateTime { .. } => .DateTime { value: DateTime.read(ty, b, mut at)? },
+        .DateTime64 { .. } => .DateTime64 { value: DateTime64.read(ty, b, mut at)? },
+        .Enum8 { items } => enum_name(items, clickhouse.wire.read_i8(b, mut at)?.to_i16())?,
+        .Enum16 { items } => enum_name(items, clickhouse.wire.read_i16_le(b, mut at)?)?,
+        .Nullable { inner } => {
+            if clickhouse.wire.read_bool(b, mut at)? { return .Null }
+            read_value(inner.view(), b, mut at, depth)?
+        },
+        .LowCardinality { inner } => read_value(inner.view(), b, mut at, depth)?,
+        .Array { inner } => {
+            let count = clickhouse.wire.read_varint(b, mut at)?
+            let items: Vec<Value> = []
+            for _ in 0..count { items.push(read_value(inner.view(), b, mut at, depth)?) }
+            .Array { items }
+        },
+        .Map { .. } => read_value(ty.layout(), b, mut at, depth)?,
+        .Tuple { items } => .Tuple { items: [read_value(i.ty, b, mut at, depth)? for i in items] },
+        .Variant { items } => {
+            let .Some(i) = clickhouse.wire.read_variant_index(b, mut at, items.len())? else { return .Null }
+            read_value(items[i], b, mut at, depth)?
+        },
+        .Dynamic => {
+            let own = clickhouse.wire.read_type(b, mut at)?
+            // A `Dynamic` that is `NULL` has type `Nothing` and no value.
+            if own is .Nothing { return .Null }
+            read_value(own, b, mut at, depth + 1)?
+        },
+        .Json { paths } => .Json { value: read_json(paths, b, mut at, depth)? },
+    }
+}

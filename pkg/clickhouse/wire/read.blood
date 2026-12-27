@@ -1,0 +1,227 @@
+/// Bounds-checked RowBinary readers over a byte slice and a cursor.
+///
+/// Each reader advances `at` past the value it returns. On failure `at` is left where that reader
+/// started, so a stream can fetch more bytes and retry. None of them allocates on success.
+namespace clickhouse.wire
+
+/// Fails `Truncated` unless `n` bytes remain at `at`.
+@inline
+priv fn need(b: [u8], at: u64, n: u64) fails { clickhouse.Error } {
+    if at > b.len() || b.len() - at < n { fail clickhouse.Error.Truncated }
+}
+
+@inline
+pub fn read_u8(b: [u8], mut at: u64) -> u8 fails { clickhouse.Error } {
+    need(b, at, 1)?
+    let v = b[at]
+    at += 1
+    v
+}
+
+@inline
+pub fn read_u16_le(b: [u8], mut at: u64) -> u16 fails { clickhouse.Error } {
+    need(b, at, 2)?
+    let v = std.bytes.load_u16_le(b, at)
+    at += 2
+    v
+}
+
+@inline
+pub fn read_u32_le(b: [u8], mut at: u64) -> u32 fails { clickhouse.Error } {
+    need(b, at, 4)?
+    let v = std.bytes.load_u32_le(b, at)
+    at += 4
+    v
+}
+
+@inline
+pub fn read_u64_le(b: [u8], mut at: u64) -> u64 fails { clickhouse.Error } {
+    need(b, at, 8)?
+    let v = std.bytes.load_u64_le(b, at)
+    at += 8
+    v
+}
+
+@inline
+pub fn read_i8(b: [u8], mut at: u64) -> i8 fails { clickhouse.Error } { read_u8(b, mut at)?.to_i8() }
+
+@inline
+pub fn read_i16_le(b: [u8], mut at: u64) -> i16 fails { clickhouse.Error } { read_u16_le(b, mut at)?.to_i16() }
+
+@inline
+pub fn read_i32_le(b: [u8], mut at: u64) -> i32 fails { clickhouse.Error } { read_u32_le(b, mut at)?.to_i32() }
+
+@inline
+pub fn read_i64_le(b: [u8], mut at: u64) -> i64 fails { clickhouse.Error } { read_u64_le(b, mut at)?.to_i64() }
+
+@inline
+pub fn read_f32_le(b: [u8], mut at: u64) -> f32 fails { clickhouse.Error } { std.f32.from_bits(read_u32_le(b, mut at)?) }
+
+@inline
+pub fn read_f64_le(b: [u8], mut at: u64) -> f64 fails { clickhouse.Error } { std.f64.from_bits(read_u64_le(b, mut at)?) }
+
+/// Reads a `Bool` or a `Nullable` marker byte. Anything but `0` or `1` is `Malformed`.
+@inline
+pub fn read_bool(b: [u8], mut at: u64) -> bool fails { clickhouse.Error } {
+    need(b, at, 1)?
+    let v = b[at]
+    if v > 1 { fail clickhouse.Error.Malformed { detail: "boolean byte is not 0 or 1" } }
+    at += 1
+    v == 1
+}
+
+/// Reads an unsigned LEB128 length. Fails `Malformed` past 64 bits.
+@inline
+pub fn read_varint(b: [u8], mut at: u64) -> u64 fails { clickhouse.Error } {
+    let pos = at
+    let shift: u64 = 0
+    let out: u64 = 0
+    loop {
+        need(b, pos, 1)?
+        let c = b[pos].to_u64()
+        if shift == 63 && c > 1 { fail clickhouse.Error.Malformed { detail: "length does not fit in 64 bits" } }
+        out = out | ((c & 127) << shift)
+        pos += 1
+        if c < 128 { break }
+        shift += 7
+    }
+    at = pos
+    out
+}
+
+/// Reads a `String` and lends its bytes. ClickHouse strings may hold any bytes, not only UTF-8.
+@inline
+pub fn read_bytes(b: [u8], mut at: u64) -> [u8] from { b } fails { clickhouse.Error } {
+    let pos = at
+    let len = read_varint(b, mut pos)?
+    need(b, pos, len)?
+    at = pos + len
+    b[pos..pos + len]
+}
+
+/// Lends the `len` bytes of a `FixedString`, including any trailing zero padding.
+@inline
+pub fn read_fixed(b: [u8], mut at: u64, len: u64) -> [u8] from { b } fails { clickhouse.Error } {
+    need(b, at, len)?
+    let from = at
+    at += len
+    b[from..from + len]
+}
+
+/// Reads a `String` as owned text. Fails `Malformed` when it is not UTF-8.
+/// Text of up to 23 bytes is stored inline and does not allocate.
+@inline
+pub fn read_str(b: [u8], mut at: u64) -> str fails { clickhouse.Error } {
+    let pos = at
+    let raw = read_bytes(b, mut pos)?
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed => fail clickhouse.Error.Malformed { detail: "string is not UTF-8" },
+    }
+    at = pos
+    text
+}
+
+/// Reads a `UUID`, which ClickHouse sends as two little-endian halves, high half first.
+@inline
+pub fn read_uuid(b: [u8], mut at: u64) -> clickhouse.Uuid fails { clickhouse.Error } {
+    need(b, at, 16)?
+    let hi = std.bytes.load_u64_le(b, at)
+    let lo = std.bytes.load_u64_le(b, at + 8)
+    at += 16
+    clickhouse.Uuid { hi, lo }
+}
+
+/// Reads a little-endian 128-bit integer as its low and high halves.
+@inline
+pub fn read_u128_le(b: [u8], mut at: u64) -> (u64, u64) fails { clickhouse.Error } {
+    need(b, at, 16)?
+    let lo = std.bytes.load_u64_le(b, at)
+    let hi = std.bytes.load_u64_le(b, at + 8)
+    at += 16
+    (lo, hi)
+}
+
+/// Reads a little-endian 256-bit integer as four numbers, lowest first.
+@inline
+pub fn read_u256_le(b: [u8], mut at: u64) -> [u64; 4] fails { clickhouse.Error } {
+    need(b, at, 32)?
+    let from = at
+    at += 32
+    [
+        std.bytes.load_u64_le(b, from), std.bytes.load_u64_le(b, from + 8), std.bytes.load_u64_le(b, from + 16),
+        std.bytes.load_u64_le(b, from + 24),
+    ]
+}
+
+/// How many bytes a `Decimal` of `precision` digits takes.
+@inline
+pub fn decimal_size(precision: u8) -> u64 {
+    if precision <= 9 { 4 } else if precision <= 18 { 8 } else if precision <= 38 { 16 } else { 32 }
+}
+
+/// Moves `at` past one value of type `ty` without building it. Allocates only for the types that
+/// `Dynamic` and `JSON` values carry.
+pub fn skip_value(ty: clickhouse.Type, b: [u8], mut at: u64) fails { clickhouse.Error } {
+    let pos = at
+    skip_from(ty, b, mut pos, 0)?
+    at = pos
+}
+
+priv fn skip_fixed(b: [u8], mut at: u64, len: u64) fails { clickhouse.Error } {
+    need(b, at, len)?
+    at += len
+}
+
+/// `depth` counts the `Dynamic` and `JSON` values around this one.
+priv fn skip_from(ty: clickhouse.Type, b: [u8], mut at: u64, depth: u64) fails { clickhouse.Error } {
+    match ty {
+        .Nothing => fail clickhouse.Error.Malformed { detail: "Nothing has no values" },
+        .Bool => { let _ = read_bool(b, mut at)? },
+        .Int8 | .UInt8 | .Enum8 { .. } => skip_fixed(b, mut at, 1)?,
+        .Int16 | .UInt16 | .Date | .Enum16 { .. } => skip_fixed(b, mut at, 2)?,
+        .Int32 | .UInt32 | .Float32 | .Date32 | .Ipv4 | .DateTime { .. } => skip_fixed(b, mut at, 4)?,
+        .Int64 | .UInt64 | .Float64 | .DateTime64 { .. } => skip_fixed(b, mut at, 8)?,
+        .Int128 | .UInt128 | .Uuid | .Ipv6 => skip_fixed(b, mut at, 16)?,
+        .Int256 | .UInt256 => skip_fixed(b, mut at, 32)?,
+        .Decimal { precision, .. } => skip_fixed(b, mut at, decimal_size(precision))?,
+        .FixedString { len } => skip_fixed(b, mut at, len)?,
+        .String => { let _ = read_bytes(b, mut at)? },
+        .Nullable { inner } => {
+            if !read_bool(b, mut at)? { skip_from(inner.view(), b, mut at, depth)? }
+        },
+        .LowCardinality { inner } => skip_from(inner.view(), b, mut at, depth)?,
+        .Array { inner } => {
+            let n = read_varint(b, mut at)?
+            for _ in 0..n { skip_from(inner.view(), b, mut at, depth)? }
+        },
+        .Map { key, value } => {
+            let n = read_varint(b, mut at)?
+            for _ in 0..n {
+                skip_from(key.view(), b, mut at, depth)?
+                skip_from(value.view(), b, mut at, depth)?
+            }
+        },
+        .Tuple { items } => {
+            for item in items { skip_from(item.ty, b, mut at, depth)? }
+        },
+        .Variant { items } => {
+            if read_variant_index(b, mut at, items.len())? is .Some(i) { skip_from(items[i], b, mut at, depth)? }
+        },
+        .Dynamic => skip_dynamic(b, mut at, depth)?,
+        .Json { paths } => {
+            for _ in 0..read_varint(b, mut at)? {
+                match clickhouse.json_path_type(paths, read_bytes(b, mut at)?) {
+                    .Some(typed) => skip_from(typed, b, mut at, depth + 1)?,
+                    .None => skip_dynamic(b, mut at, depth + 1)?,
+                }
+            }
+        },
+    }
+}
+
+priv fn skip_dynamic(b: [u8], mut at: u64, depth: u64) fails { clickhouse.Error } {
+    if depth >= clickhouse.MAX_VALUE_DEPTH { fail clickhouse.Error.Malformed { detail: "value is nested too deeply" } }
+    let ty = read_type(b, mut at)?
+    // A `Dynamic` that is `NULL` has type `Nothing` and no value.
+    if !(ty is .Nothing) { skip_from(ty, b, mut at, depth + 1)? }
+}

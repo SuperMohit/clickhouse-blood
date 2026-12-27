@@ -1,0 +1,39 @@
+/// RowBinary writers that append to a growable buffer. Fixed-width integers go straight to
+/// `std.bytes.Bytes.push_u64_le` and its siblings.
+namespace clickhouse.wire
+
+/// Appends an unsigned LEB128 length.
+@inline
+pub fn write_varint(mut out: std.bytes.Bytes, value: u64) {
+    let rest = value
+    while rest >= 128 {
+        out.push_byte((rest & 127).to_u8() | 128)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// Appends a `String`: its length, then its bytes.
+@inline
+pub fn write_bytes(mut out: std.bytes.Bytes, value: [u8]) {
+    write_varint(mut out, value.len())
+    out.push_bytes(value)
+}
+
+/// Appends a `FixedString(len)`, padding with zero bytes. Fails `BadValue` when `value` is longer.
+pub fn write_fixed(mut out: std.bytes.Bytes, value: [u8], len: u64) fails { clickhouse.Error } {
+    if value.len() > len { fail clickhouse.Error.BadValue { detail: "value is longer than its FixedString" } }
+    out.push_bytes(value)
+    for _ in value.len()..len { out.push_byte(0) }
+}
+
+/// Appends a `Bool`, or a `Nullable` marker where `true` means `NULL`.
+@inline
+pub fn write_bool(mut out: std.bytes.Bytes, value: bool) { out.push_byte(if value { 1 } else { 0 }) }
+
+/// Appends a `UUID` as two little-endian halves, high half first.
+@inline
+pub fn write_uuid(mut out: std.bytes.Bytes, value: clickhouse.Uuid) {
+    out.push_u64_le(value.hi)
+    out.push_u64_le(value.lo)
+}

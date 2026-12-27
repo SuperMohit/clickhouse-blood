@@ -1,0 +1,136 @@
+/// Types in the binary form that `Dynamic` and `JSON` values carry with them.
+namespace clickhouse.wire
+
+/// Reads one type. Fails `UnsupportedType` on one this version cannot read, which leaves the rest of
+/// the row unreadable too, because the length of its value is unknown.
+pub fn read_type(b: [u8], mut at: u64) -> clickhouse.Type fails { clickhouse.Error } {
+    let pos = at
+    let ty = type_from(b, mut pos, 0)?
+    at = pos
+    ty
+}
+
+priv fn boxed_type(b: [u8], mut at: u64, depth: u64) -> Box<clickhouse.Type> fails { clickhouse.Error } {
+    let inner = type_from(b, mut at, depth + 1)?
+    Box.new(move inner)
+}
+
+priv fn tuple_items(b: [u8], mut at: u64, depth: u64, named: bool) -> Vec<clickhouse.TupleItem> fails { clickhouse.Error } {
+    let items: Vec<clickhouse.TupleItem> = []
+    for _ in 0..read_varint(b, mut at)? {
+        let name = if named { read_str(b, mut at)? } else { "" }
+        items.push(clickhouse.TupleItem { name, ty: type_from(b, mut at, depth + 1)? })
+    }
+    items
+}
+
+priv fn enum_items(b: [u8], mut at: u64, wide: bool) -> Vec<clickhouse.EnumItem> fails { clickhouse.Error } {
+    let items: Vec<clickhouse.EnumItem> = []
+    for _ in 0..read_varint(b, mut at)? {
+        let name = read_str(b, mut at)?
+        let value = if wide { read_i16_le(b, mut at)? } else { read_i8(b, mut at)?.to_i16() }
+        items.push(clickhouse.EnumItem { name, value })
+    }
+    items
+}
+
+priv fn decimal_type(b: [u8], mut at: u64) -> clickhouse.Type fails { clickhouse.Error } {
+    let precision = read_u8(b, mut at)?
+    let scale = read_u8(b, mut at)?
+    if precision == 0 || precision > 76 || scale > precision {
+        fail clickhouse.Error.Malformed { detail: "bad Decimal precision or scale" }
+    }
+    .Decimal { precision, scale }
+}
+
+priv fn precision_byte(b: [u8], mut at: u64) -> u8 fails { clickhouse.Error } {
+    let precision = read_u8(b, mut at)?
+    if precision > 9 { fail clickhouse.Error.Malformed { detail: "bad DateTime64 precision" } }
+    precision
+}
+
+/// The settings that a binary `JSON` type starts with, and then its typed paths.
+priv fn json_type(b: [u8], mut at: u64, depth: u64) -> clickhouse.Type fails { clickhouse.Error } {
+    if read_u8(b, mut at)? != 0 { fail clickhouse.Error.UnsupportedType { name: "JSON of a newer version" } }
+    let _ = read_varint(b, mut at)?
+    let _ = read_u8(b, mut at)?
+    let paths = tuple_items(b, mut at, depth, true)?
+    // Skipped paths, then skipped patterns. The server has already applied them.
+    for _ in 0..2u64 {
+        for _ in 0..read_varint(b, mut at)? { let _ = read_bytes(b, mut at)? }
+    }
+    .Json { paths }
+}
+
+priv fn type_from(b: [u8], mut at: u64, depth: u64) -> clickhouse.Type fails { clickhouse.Error } {
+    if depth >= clickhouse.MAX_TYPE_DEPTH { fail clickhouse.Error.Malformed { detail: "type is nested too deeply" } }
+    let code = read_u8(b, mut at)?
+    match code {
+        0x00 => .Nothing,
+        0x01 => .UInt8,
+        0x02 => .UInt16,
+        0x03 => .UInt32,
+        0x04 => .UInt64,
+        0x05 => .UInt128,
+        0x06 => .UInt256,
+        0x07 => .Int8,
+        0x08 => .Int16,
+        0x09 => .Int32,
+        0x0a => .Int64,
+        0x0b => .Int128,
+        0x0c => .Int256,
+        0x0d => .Float32,
+        0x0e => .Float64,
+        0x0f => .Date,
+        0x10 => .Date32,
+        0x11 => .DateTime { timezone: "" },
+        0x12 => .DateTime { timezone: read_str(b, mut at)? },
+        0x13 => .DateTime64 { precision: precision_byte(b, mut at)?, timezone: "" },
+        0x14 => {
+            let precision = precision_byte(b, mut at)?
+            .DateTime64 { precision, timezone: read_str(b, mut at)? }
+        },
+        0x15 => .String,
+        0x16 => {
+            let len = read_varint(b, mut at)?
+            if len == 0 { fail clickhouse.Error.Malformed { detail: "FixedString of no bytes" } }
+            .FixedString { len }
+        },
+        0x17 => .Enum8 { items: enum_items(b, mut at, false)? },
+        0x18 => .Enum16 { items: enum_items(b, mut at, true)? },
+        0x19 | 0x1a | 0x1b | 0x1c => decimal_type(b, mut at)?,
+        0x1d => .Uuid,
+        0x1e => .Array { inner: boxed_type(b, mut at, depth)? },
+        0x1f | 0x20 => {
+            let items = tuple_items(b, mut at, depth, code == 0x20)?
+            if items.len() == 0 { fail clickhouse.Error.UnsupportedType { name: "Tuple()" } }
+            .Tuple { items }
+        },
+        0x23 => .Nullable { inner: boxed_type(b, mut at, depth)? },
+        0x26 => .LowCardinality { inner: boxed_type(b, mut at, depth)? },
+        0x27 => {
+            let key = boxed_type(b, mut at, depth)?
+            .Map { key, value: boxed_type(b, mut at, depth)? }
+        },
+        0x28 => .Ipv4,
+        0x29 => .Ipv6,
+        0x2a => .Variant { items: [i.ty.clone() for i in tuple_items(b, mut at, depth, false)?] },
+        0x2b => {
+            let _ = read_u8(b, mut at)?
+            .Dynamic
+        },
+        0x2d => .Bool,
+        0x30 => json_type(b, mut at, depth)?,
+        _ => fail clickhouse.Error.UnsupportedType { name: "type code $code inside a Dynamic or JSON value" },
+    }
+}
+
+/// Reads which of a `Variant`'s types comes next, or `.None` for `NULL`.
+@inline
+pub fn read_variant_index(b: [u8], mut at: u64, count: u64) -> Option<u64> fails { clickhouse.Error } {
+    need(b, at, 1)?
+    let index = b[at].to_u64()
+    if index != 255 && index >= count { fail clickhouse.Error.Malformed { detail: "Variant index is out of range" } }
+    at += 1
+    if index == 255 { .None } else { .Some(index) }
+}

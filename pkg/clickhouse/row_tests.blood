@@ -1,0 +1,236 @@
+namespace clickhouse
+
+/// A caller's own field type: a `FixedString(4)` that does not allocate.
+@derive(Copy, Eq, Show)
+priv struct Code { bytes: [u8; 4] }
+
+impl FromColumn for Code {
+    fn accepts(ty: Type) -> bool { ty is .FixedString { len: 4 } }
+    fn read(ty: Type, b: [u8], mut at: u64) -> Code fails { Error } {
+        let raw = clickhouse.wire.read_fixed(b, mut at, 4)?
+        Code { bytes: [raw[0], raw[1], raw[2], raw[3]] }
+    }
+}
+
+/// Fields of the captured row, out of order and with columns left out.
+@derive(clickhouse.Row)
+priv struct Captured {
+    arr2: Vec<Vec<str>>
+    lcn: Option<str>
+    @clickhouse.Row(column: "lc") label: str
+    arr: Vec<u16>
+    n1: Option<str>
+    n0: Option<str>
+    dt64: DateTimeMillis
+    dt: DateTime
+    d32: Date32
+    d: Date
+    fs: Code
+    id: Uuid
+    @clickhouse.Row(column: "s") raw: std.bytes.Bytes
+    b: bool
+    f64: f64
+    f32: f32
+    i64: i64
+    i32: i32
+    i16: i16
+    i8: i8
+    u64: u64
+    u32: u32
+    u16: u16
+    u8: u8
+}
+
+@derive(clickhouse.Row, Eq, Show)
+priv struct User {
+    id: u64
+    name: str
+    score: Option<i32>
+}
+
+priv fn column(name: str, ty: str) -> Column fails { Error } { Column { name: name.clone(), ty: Type.parse(ty)? } }
+
+priv fn user_header() -> Header fails { Error } {
+    Header { columns: [column("id", "UInt64")?, column("name", "String")?, column("score", "Nullable(Int32)")?] }
+}
+
+priv fn push_user(mut out: std.bytes.Bytes, id: u64, name: str, score: i32) {
+    out.push_u64_le(id)
+    clickhouse.wire.write_bytes(mut out, name)
+    clickhouse.wire.write_bool(mut out, false)
+    out.push_u32_le(score.to_u32())
+}
+
+priv fn new_error<T: Row>(h: Header) -> Option<Error> { (try Decoder.new<T>(h)).err() }
+
+test "a row from a real server, in another order and with columns skipped" {
+    let b = golden()?
+    let at: u64 = 0
+    let h = Header.read(b, mut at)?
+    let d = Decoder.new<Captured>(h)?
+    let row = d.read(b, mut at)?
+    assert at == b.len()
+    assert row.u8 == 255
+    assert row.u16 == 65535
+    assert row.u32 == 4294967295
+    assert row.u64 == 18446744073709551615
+    assert row.i8 == -1
+    assert row.i16 == -2
+    assert row.i32 == -3
+    assert row.i64 == -4
+    assert row.f32 == 1.5
+    assert row.f64 == -0.25
+    assert row.b
+    assert std.bytes.eq(row.raw.view_of(), "héllo")
+    assert row.id.to_text() == "00112233-4455-6677-8899-aabbccddeeff"
+    assert row.fs == Code { bytes: [97, 98, 0, 0] }
+    assert row.d == Date { days: 19724 }
+    assert row.d32 == Date32 { days: -3653 }
+    assert row.dt == DateTime { seconds: 1704164645 }
+    assert row.dt64 == DateTimeMillis { millis: 1704164645678 }
+    assert row.n0 == .None
+    assert row.n1 == .Some("x")
+    assert row.label == "lc"
+    assert row.lcn == .Some("y")
+    assert row.arr == [1, 2, 3]
+    assert row.arr2 == [["a"], [], ["b", "c"]]
+}
+
+test "rows whose columns are the fields in order" {
+    let out = std.bytes.Bytes.new()
+    push_user(mut out, 7, "ann", -5)
+    out.push_u64_le(8)
+    clickhouse.wire.write_bytes(mut out, "bo")
+    clickhouse.wire.write_bool(mut out, true)
+    let d = Decoder.new<User>(user_header()?)?
+    let at: u64 = 0
+    assert d.read(out.view_of(), mut at)? == User { id: 7, name: "ann", score: .Some(-5) }
+    assert d.read(out.view_of(), mut at)? == User { id: 8, name: "bo", score: .None }
+    assert at == out.len()
+}
+
+@derive(clickhouse.Row, Copy, Eq, Show)
+priv struct Span { from_id: u64, to_id: u64 }
+
+test "the same columns in another order still reach their own fields" {
+    // Both columns have one type, so reading them in field order would swap them without an error.
+    let d = Decoder.new<Span>(Header { columns: [column("to_id", "UInt64")?, column("from_id", "UInt64")?] })?
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(20)
+    out.push_u64_le(10)
+    let at: u64 = 0
+    assert d.read(out.view_of(), mut at)? == Span { from_id: 10, to_id: 20 }
+    assert at == out.len()
+}
+
+test "columns that no field wants may follow the fields" {
+    let h = user_header()?
+    h.columns.push(column("extra", "Array(String)")?)
+    let out = std.bytes.Bytes.new()
+    for id in 1..=2 {
+        push_user(mut out, id, "ann", 1)
+        clickhouse.wire.write_varint(mut out, 1)
+        clickhouse.wire.write_bytes(mut out, "skipped")
+    }
+    let d = Decoder.new<User>(h)?
+    let at: u64 = 0
+    assert d.read(out.view_of(), mut at)?.id == 1
+    assert d.read(out.view_of(), mut at)?.id == 2
+    assert at == out.len()
+}
+
+test "a missing column is named" {
+    let h = Header { columns: [column("id", "UInt64")?, column("score", "Nullable(Int32)")?] }
+    assert new_error<User>(h) == .Some(Error.MissingColumn { name: "name" })
+}
+
+test "a repeated column is refused only when a field wants it" {
+    let h = user_header()?
+    h.columns.push(column("other", "UInt8")?)
+    h.columns.push(column("other", "UInt8")?)
+    assert new_error<User>(h) == .None
+    h.columns.push(column("id", "UInt64")?)
+    assert new_error<User>(h) == .Some(Error.DuplicateColumn { name: "id" })
+}
+
+test "a column of another type is refused, never converted" {
+    let cases: Vec<(u64, str)> = [
+        (0, "UInt32"), (0, "Int64"), (0, "Nullable(UInt64)"), (0, "DateTime64(3)"),
+        (1, "FixedString(3)"), (1, "Nullable(String)"), (1, "Array(String)"), (1, "Enum8('a' = 1)"),
+        (2, "Int32"), (2, "Nullable(UInt32)"), (2, "Array(Int32)"),
+    ]
+    for case in cases {
+        let h = user_header()?
+        h.columns[case.0].ty = Type.parse(case.1)?
+        let name = h.columns[case.0].name.clone()
+        assert new_error<User>(h) == .Some(Error.ColumnType { name, found: Type.parse(case.1)? })
+    }
+}
+
+test "LowCardinality reads like the type inside it, at any depth" {
+    assert accepts_column<str>(Type.parse("LowCardinality(String)")?)
+    assert accepts_column<Option<str>>(Type.parse("LowCardinality(Nullable(String))")?)
+    assert accepts_column<Vec<str>>(Type.parse("Array(LowCardinality(String))")?)
+    assert !accepts_column<str>(Type.parse("LowCardinality(Nullable(String))")?)
+    assert !accepts_column<Vec<u8>>(Type.String)
+}
+
+/// Every cut of `b` must fail `Truncated` and leave `at` alone, and `d` must still work after it.
+priv fn check_cuts<T: Row>(h: Header, b: [u8], from: u64) fails { Error } {
+    let d = Decoder.new<T>(h)?
+    for n in from..b.len() {
+        let at = from
+        assert (try d.read(b[0..n], mut at)).err() == .Some(Error.Truncated)
+        assert at == from
+    }
+    let at = from
+    let _ = d.read(b, mut at)?
+    assert at == b.len()
+}
+
+test "a row cut anywhere can be retried, in either column order" {
+    let b = golden()?
+    let at: u64 = 0
+    let h = Header.read(b, mut at)?
+    check_cuts<Captured>(h, b, at)?
+    let out = std.bytes.Bytes.new()
+    push_user(mut out, 7, "ann", -5)
+    check_cuts<User>(user_header()?, out.view_of(), 0)?
+}
+
+test "a corrupt array length reserves nothing" {
+    let at: u64 = 0
+    let r: Result<Vec<u64>, Error> = try FromColumn.read(Type.parse("Array(UInt64)")?, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01abc", mut at)
+    assert r.err() == .Some(Error.Truncated)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sum_ids(mut d: Decoder<User>, b: [u8]) -> u64 fails { Error } {
+    let at: u64 = 0
+    let total: u64 = 0
+    while at < b.len() { total += d.read(b, mut at)?.id }
+    total
+}
+
+test "rows of numbers and short text never allocate, in either column order" {
+    let out = std.bytes.Bytes.new()
+    for id in 0..100 { push_user(mut out, id, "twenty-three bytes long", 1) }
+    let ordered = Decoder.new<User>(user_header()?)?
+    assert sum_ids(mut ordered, out.view_of())? == 4950
+
+    let mixed = std.bytes.Bytes.new()
+    for id in 0..100 {
+        clickhouse.wire.write_bytes(mut mixed, "short")
+        clickhouse.wire.write_bool(mut mixed, true)
+        clickhouse.wire.write_bytes(mut mixed, "a skipped column, longer than twenty-three bytes")
+        mixed.push_u64_le(id)
+    }
+    let h = Header {
+        columns: [
+            column("name", "String")?, column("score", "Nullable(Int32)")?, column("extra", "String")?,
+            column("id", "UInt64")?,
+        ],
+    }
+    let shuffled = Decoder.new<User>(h)?
+    assert sum_ids(mut shuffled, mixed.view_of())? == 4950
+}

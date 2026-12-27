@@ -1,0 +1,35 @@
+/// The column names and types that start a `RowBinaryWithNamesAndTypes` reply.
+namespace clickhouse
+
+/// Most columns `Header.read` accepts, so a corrupt count cannot run away.
+pub const MAX_COLUMNS: u64 = 65536
+
+/// One result column.
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str
+    pub ty: Type
+}
+
+/// Every result column, in the order values appear in each row.
+@derive(Eq, Show)
+pub struct Header {
+    pub columns: Vec<Column>
+}
+
+/// Reads the header at `at` and moves past it. On failure `at` does not move; `Truncated` means
+/// more bytes are needed.
+pub fn Header.read(b: [u8], mut at: u64) -> Header fails { Error } {
+    let pos = at
+    let count = clickhouse.wire.read_varint(b, mut pos)?
+    if count > MAX_COLUMNS { fail Error.Malformed { detail: "too many columns" } }
+    let names: Vec<str> = []
+    for _ in 0..count { names.push(clickhouse.wire.read_str(b, mut pos)?) }
+    let columns: Vec<Column> = Vec.with_capacity(count)
+    for name in move names {
+        let ty = Type.parse(clickhouse.wire.read_str(b, mut pos)?)?
+        columns.push(Column { name, ty })
+    }
+    at = pos
+    Header { columns }
+}

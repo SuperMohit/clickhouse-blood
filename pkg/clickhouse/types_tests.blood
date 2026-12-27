@@ -1,0 +1,74 @@
+namespace clickhouse
+
+priv fn parse_error(name: str) -> Option<Error> { (try Type.parse(name)).err() }
+
+test "nested types" {
+    assert Type.parse("Array(LowCardinality(Nullable(String)))")? == Type.Array {
+        inner: Box.new(Type.LowCardinality { inner: Box.new(Type.Nullable { inner: Box.new(Type.String) }) }),
+    }
+}
+
+test "enum values may be negative and names may hold escapes" {
+    assert Type.parse("Enum8('a\\'b' = -128, 'c, (d)' = 127)")? == Type.Enum8 {
+        items: [EnumItem { name: "a'b", value: -128 }, EnumItem { name: "c, (d)", value: 127 }],
+    }
+}
+
+test "dates with and without a timezone" {
+    assert Type.parse("DateTime")? == Type.DateTime { timezone: "" }
+    assert Type.parse("DateTime('Asia/Kolkata')")? == Type.DateTime { timezone: "Asia/Kolkata" }
+    assert Type.parse("DateTime64(9)")? == Type.DateTime64 { precision: 9, timezone: "" }
+}
+
+test "types that are not supported yet are named" {
+    assert parse_error("Array(BFloat16)") == .Some(Error.UnsupportedType { name: "BFloat16" })
+    assert parse_error("Tuple(a Variant(Point))") == .Some(Error.UnsupportedType { name: "Point" })
+    assert parse_error("Array(Tuple())") == .Some(Error.UnsupportedType { name: "Tuple()" })
+}
+
+test "tuple elements may be named, even like a type" {
+    assert Type.parse("Tuple(UInt8, Array Array(String), `a \\` b` IPv4)")? == Type.Tuple {
+        items: [
+            TupleItem { name: "", ty: Type.UInt8 },
+            TupleItem { name: "Array", ty: Type.Array { inner: Box.new(Type.String) } },
+            TupleItem { name: "a ` b", ty: Type.Ipv4 },
+        ],
+    }
+}
+
+test "JSON keeps only the paths that have a type" {
+    let typed: Vec<TupleItem> = [
+        TupleItem { name: "a.b", ty: Type.UInt32 }, TupleItem { name: "SKIP", ty: Type.String },
+        TupleItem { name: "c.d", ty: Type.Array { inner: Box.new(Type.Dynamic) } },
+    ]
+    assert Type.parse("JSON(max_dynamic_paths=8, `a.b` UInt32, SKIP z.y, SKIP REGEXP 'q, (.*)', SKIP `w x`, `SKIP` String, c.d Array(Dynamic(max_types=3)))")?
+        == Type.Json { paths: typed }
+    assert Type.parse("JSON")? == Type.Json { paths: [] }
+}
+
+test "layout removes LowCardinality and Map at every depth" {
+    let ty = Type.parse("Tuple(Map(LowCardinality(String), Array(LowCardinality(Nullable(String)))))")?
+    assert ty.layout() == Type.parse("Tuple(Array(Tuple(String, Array(Nullable(String)))))")?
+}
+
+test "bad grammar is refused" {
+    let bad: Vec<str> = [
+        "", " ", "(", "Array", "Array(", "Array()", "Array(String", "String)", "String String",
+        "FixedString(0)", "FixedString(99999999999999999999999)", "FixedString()", "DateTime64(10)",
+        "DateTime64", "DateTime(UTC)", "DateTime('UTC", "Enum8()", "Enum8('a')", "Enum8('a' = 128)",
+        "Enum8('a' = -129)", "Enum16('a' = 32768)", "Enum8('a' = 1,)", "Enum8('a\\q' = 1)", "Enum8('a\\",
+        "Decimal(9)", "Decimal(0, 0)", "Decimal(77, 0)", "Decimal(9, 10)", "Map(String)", "Map(String, UInt8, UInt8)",
+        "Tuple", "Tuple(", "Tuple(UInt8", "Tuple(UInt8,)", "Tuple(`a UInt8)",
+        "Variant", "Variant()", "Variant(UInt8", "Dynamic(", "Dynamic(max_types)", "JSON(", "JSON()", "JSON(a)",
+        "JSON(SKIP)", "JSON(a UInt8", "JSON(a = )",
+    ]
+    for name in bad {
+        assert parse_error(name) is .Some(Error.BadType { .. })
+    }
+}
+
+test "nesting is limited" {
+    let deep = ""
+    for _ in 0..5000 { deep.push("Array(") }
+    assert parse_error(deep) is .Some(Error.BadType { .. })
+}

@@ -1,0 +1,98 @@
+/// The compile-time half of `@derive(clickhouse.Row)`.
+namespace clickhouse
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn row_fields(s: std.meta.Schema) -> Vec<std.meta.Field> fails { std.meta.Refused } {
+    let fields = match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        _ => fail refuse("", "clickhouse.Row can only be derived for a struct that is not linear"),
+    }
+    if fields.len() == 0 { fail refuse("", "clickhouse.Row needs at least one field") }
+    if std.meta.is_positional(fields.view_of()) { fail refuse("", "clickhouse.Row needs named fields") }
+    for f in fields {
+        if f.refined is .Some(_) { fail refuse(f.name, "clickhouse.Row does not support refined types") }
+    }
+    fields
+}
+
+/// The column each field reads: its `column` setting, else its own name.
+priv fn row_columns(fields: Vec<std.meta.Field>) -> Vec<str> fails { std.meta.Refused } {
+    let out: Vec<str> = []
+    for f in fields {
+        let column = std.meta.attr_str(f.attrs, "column", f.name)?
+        if column == "" { fail refuse(f.name, "the column name must not be empty") }
+        for seen in out {
+            if seen == column { fail refuse(f.name, "two fields read the column `${column}`") }
+        }
+        out.push(column)
+    }
+    out
+}
+
+priv fn build_row(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let fields = row_fields(s)?
+    let columns = row_columns(fields)?
+    let find_column = std.meta.declared_use(s, "clickhouse.internal.find_column")?
+    let read_field = std.meta.declared_use(s, "clickhouse.internal.read_field")?
+    let b = std.meta.builder(s)
+    // Both functions number their parameters from 0.
+    let p0 = std.meta.param(mut b, 0)
+    let p1 = std.meta.param(mut b, 1)
+    let p2 = std.meta.param(mut b, 2)
+    let p3 = std.meta.param(mut b, 3)
+    let found: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let ty = fields[i].ty
+        let column = columns[i].clone()
+        let slot = std.meta.u64_lit(mut b, i)
+        found.push(quote { $find_column::<$(ty)>($p0, $column)? })
+        inits.push(std.meta.FieldInit {
+            name: fields[i].name.clone(),
+            value: quote { $read_field::<$(ty)>($p0, $p1, $p2, mut $p3, $slot)? },
+        })
+    }
+    let find_body: std.meta.Expr = quote { [..$found] }
+    let read_body = std.meta.quote_record(mut b, s.target, inits)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "find_columns", overflow: std.meta.OverflowMode.Default, body: find_body },
+        std.meta.ImplFn { name: "read_fields", overflow: std.meta.OverflowMode.Default, body: read_body },
+    ])
+}
+
+/// Writes `clickhouse.Row` for a struct; named by the trait's `@deriver`.
+@budget(max_steps: 500000)
+pub fn derive_row(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build_row(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn build_insert_row(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let fields = row_fields(s)?
+    let write_field = std.meta.declared_use(s, "clickhouse.internal.write_field")?
+    let b = std.meta.builder(s)
+    let row = std.meta.param(mut b, 0)
+    let types = std.meta.param(mut b, 1)
+    let out = std.meta.param(mut b, 2)
+    let steps: Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        let ty = fields[i].ty
+        let value = std.meta.field_expr(mut b, row, fields[i].name)
+        let slot = std.meta.u64_lit(mut b, i)
+        steps.push(quote { $write_field::<$(ty)>($value, $types, mut $out, $slot)? })
+    }
+    let body = std.meta.block_stmts(mut b, steps)
+    std.meta.emit(b, [std.meta.ImplFn { name: "write_fields", overflow: std.meta.OverflowMode.Default, body }])
+}
+
+/// Writes `clickhouse.InsertRow` for a struct; named by the trait's `@deriver`.
+@budget(max_steps: 500000)
+pub fn derive_insert_row(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build_insert_row(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

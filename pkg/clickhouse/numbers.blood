@@ -1,0 +1,188 @@
+/// Integers wider than 64 bits, and `Decimal`.
+namespace clickhouse
+
+/// An `Int128`, worth `hi * 2^64 + lo`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Int128 { pub hi: i64, pub lo: u64 }
+
+/// A `UInt128`, worth `hi * 2^64 + lo`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct UInt128 { pub hi: u64, pub lo: u64 }
+
+/// An `Int256` in two's complement, lowest 64 bits first.
+@derive(Copy, Eq, Hash)
+pub struct Int256 { pub limbs: [u64; 4] }
+
+/// A `UInt256`, lowest 64 bits first.
+@derive(Copy, Eq, Hash)
+pub struct UInt256 { pub limbs: [u64; 4] }
+
+/// A `Decimal` of any precision, worth `unscaled / 10^scale` exactly. Two are equal only when their
+/// scales are too, which holds for every value of one column.
+@derive(Copy, Eq, Hash)
+pub struct Decimal { pub unscaled: Int256, pub scale: u8 }
+
+/// `.None` when it does not fit.
+pub fn Int128.to_i64(n: Int128) -> Option<i64> { n.widen().to_i64() }
+
+/// `.None` when it does not fit.
+pub fn Int256.to_i64(n: Int256) -> Option<i64> {
+    let low = n.limbs[0].to_i64()
+    if n == Int256.from_i64(low) { .Some(low) } else { .None }
+}
+
+pub fn Int256.from_i64(n: i64) -> Int256 {
+    let fill: u64 = if n < 0 { std.u64.MAX } else { 0 }
+    Int256 { limbs: [n.to_u64(), fill, fill, fill] }
+}
+
+/// The value as an `Int256`.
+pub fn Int128.widen(n: Int128) -> Int256 {
+    let fill: u64 = if n.hi < 0 { std.u64.MAX } else { 0 }
+    Int256 { limbs: [n.lo, n.hi.to_u64(), fill, fill] }
+}
+
+pub fn Int128.to_text(n: Int128) -> str { n.widen().to_text() }
+
+pub fn UInt128.to_text(n: UInt128) -> str { digits([n.lo, n.hi, 0, 0]) }
+
+pub fn UInt256.to_text(n: UInt256) -> str { digits(n.limbs) }
+
+pub fn Int256.to_text(n: Int256) -> str {
+    if n.is_negative() { "-".concat(digits(n.magnitude())) } else { digits(n.limbs) }
+}
+
+/// Every digit of the column's scale, such as `-1.50` for a `Decimal(9, 2)`.
+pub fn Decimal.to_text(d: Decimal) -> str {
+    let scale = d.scale.to_u64()
+    let all = digits(d.unscaled.magnitude())
+    let out = if d.unscaled.is_negative() { "-" } else { "" }
+    if scale == 0 {
+        out.push(all)
+        return out
+    }
+    // At least one digit goes before the point.
+    let padded = ""
+    for _ in all.len()..scale + 1 { padded.push("0") }
+    padded.push(all)
+    let point = padded.len() - scale
+    out.push(padded[0..point])
+    out.push(".")
+    out.push(padded[point..padded.len()])
+    out
+}
+
+pub fn Int256.is_negative(n: Int256) -> bool { n.limbs[3] >> 63 == 1 }
+
+/// How many decimal digits `n` has, not counting its sign.
+fn Int256.digit_count(n: Int256) -> u64 {
+    let size = n.magnitude()
+    if size[1] | size[2] | size[3] != 0 { return digits(size).len() }
+    let count: u64 = 1
+    let rest = size[0]
+    while rest >= 10 {
+        rest = rest / 10
+        count += 1
+    }
+    count
+}
+
+/// The size of `n` without its sign.
+@overflow(wrap)
+priv fn Int256.magnitude(n: Int256) -> [u64; 4] {
+    if !n.is_negative() { return n.limbs }
+    let out: [u64; 4] = [0, 0, 0, 0]
+    let carry: u64 = 1
+    for i in 0..4u64 {
+        out[i] = ~n.limbs[i] + carry
+        if out[i] != 0 { carry = 0 }
+    }
+    out
+}
+
+/// `limbs` in base ten.
+priv fn digits(limbs: [u64; 4]) -> str {
+    let left = limbs
+    // Nine digits at a time, lowest group first.
+    let groups: Vec<u64> = []
+    loop {
+        let rest: u64 = 0
+        let more = false
+        for k in 0..4u64 {
+            let i = 3 - k
+            let high = (rest << 32) | (left[i] >> 32)
+            let low = ((high % 1_000_000_000) << 32) | (left[i] & 0xffff_ffff)
+            left[i] = ((high / 1_000_000_000) << 32) | (low / 1_000_000_000)
+            rest = low % 1_000_000_000
+            if left[i] != 0 { more = true }
+        }
+        groups.push(rest)
+        if !more { break }
+    }
+    let out = ""
+    for k in 0..groups.len() {
+        let text = "${groups[groups.len() - 1 - k]}"
+        if k > 0 {
+            for _ in text.len()..9u64 { out.push("0") }
+        }
+        out.push(text)
+    }
+    out
+}
+
+impl Show for Int128 { fn show(x: Self, mut out: str) { out.push(x.to_text()) } }
+impl Show for UInt128 { fn show(x: Self, mut out: str) { out.push(x.to_text()) } }
+impl Show for Int256 { fn show(x: Self, mut out: str) { out.push(x.to_text()) } }
+impl Show for UInt256 { fn show(x: Self, mut out: str) { out.push(x.to_text()) } }
+impl Show for Decimal { fn show(x: Self, mut out: str) { out.push(x.to_text()) } }
+
+impl FromColumn for Int128 {
+    fn accepts(ty: Type) -> bool { ty is .Int128 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> Int128 fails { Error } {
+        let halves = clickhouse.wire.read_u128_le(b, mut at)?
+        Int128 { hi: halves.1.to_i64(), lo: halves.0 }
+    }
+}
+
+impl FromColumn for UInt128 {
+    fn accepts(ty: Type) -> bool { ty is .UInt128 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> UInt128 fails { Error } {
+        let halves = clickhouse.wire.read_u128_le(b, mut at)?
+        UInt128 { hi: halves.1, lo: halves.0 }
+    }
+}
+
+impl FromColumn for Int256 {
+    fn accepts(ty: Type) -> bool { ty is .Int256 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> Int256 fails { Error } {
+        Int256 { limbs: clickhouse.wire.read_u256_le(b, mut at)? }
+    }
+}
+
+impl FromColumn for UInt256 {
+    fn accepts(ty: Type) -> bool { ty is .UInt256 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> UInt256 fails { Error } {
+        UInt256 { limbs: clickhouse.wire.read_u256_le(b, mut at)? }
+    }
+}
+
+impl FromColumn for Decimal {
+    fn accepts(ty: Type) -> bool { ty is .Decimal { .. } }
+    fn read(ty: Type, b: [u8], mut at: u64) -> Decimal fails { Error } {
+        let .Decimal { precision, scale } = ty else { fail not_accepted() }
+        let unscaled = match clickhouse.wire.decimal_size(precision) {
+            4 => Int256.from_i64(clickhouse.wire.read_i32_le(b, mut at)?.to_i64()),
+            8 => Int256.from_i64(clickhouse.wire.read_i64_le(b, mut at)?),
+            16 => {
+                let halves = clickhouse.wire.read_u128_le(b, mut at)?
+                Int128 { hi: halves.1.to_i64(), lo: halves.0 }.widen()
+            },
+            _ => Int256 { limbs: clickhouse.wire.read_u256_le(b, mut at)? },
+        }
+        Decimal { unscaled, scale }
+    }
+}

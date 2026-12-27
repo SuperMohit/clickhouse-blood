@@ -1,0 +1,109 @@
+/// Field types for ClickHouse dates and times.
+///
+/// Each holds exactly the number the server sends, and a type for one `DateTime64`
+/// precision refuses the others instead of reading the wrong time. `DateTime64` takes them all.
+/// A column's timezone only affects how ClickHouse prints it, so every timezone is accepted.
+namespace clickhouse
+
+/// A `Date`: days since 1970-01-01.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Date { pub days: u16 }
+
+/// A `Date32`: days since 1970-01-01, negative before it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Date32 { pub days: i32 }
+
+/// A `DateTime`: seconds since 1970-01-01 00:00:00 UTC.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DateTime { pub seconds: u32 }
+
+/// A `DateTime64(3)`: milliseconds since 1970-01-01 00:00:00 UTC, negative before it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DateTimeMillis { pub millis: i64 }
+
+/// A `DateTime64(6)`: microseconds since 1970-01-01 00:00:00 UTC, negative before it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DateTimeMicros { pub micros: i64 }
+
+/// A `DateTime64(9)`: nanoseconds since 1970-01-01 00:00:00 UTC, negative before it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DateTimeNanos { pub nanos: i64 }
+
+/// A `DateTime64` of any precision: `ticks` since 1970-01-01 00:00:00 UTC, `10^precision` a second.
+@derive(Copy, Eq, Hash, Show)
+pub struct DateTime64 { pub ticks: i64, pub precision: u8 }
+
+/// The calendar date.
+pub fn Date.to_civil(d: Date) -> std.time.Date { std.time.civil_from_days(d.days.to_i64()) }
+
+/// The calendar date.
+pub fn Date32.to_civil(d: Date32) -> std.time.Date { std.time.civil_from_days(d.days.to_i64()) }
+
+pub fn DateTime.to_timestamp(t: DateTime) -> std.time.Timestamp {
+    std.time.Timestamp { ns: t.seconds.to_i64() * 1_000_000_000 }
+}
+
+/// `.None` outside the years 1677 to 2262, which are all a `std.time.Timestamp` can hold.
+pub fn DateTimeMillis.to_timestamp(t: DateTimeMillis) -> Option<std.time.Timestamp> { scaled(t.millis, 1_000_000) }
+
+/// `.None` outside the years 1677 to 2262, which are all a `std.time.Timestamp` can hold.
+pub fn DateTimeMicros.to_timestamp(t: DateTimeMicros) -> Option<std.time.Timestamp> { scaled(t.micros, 1_000) }
+
+/// `.None` outside the years 1677 to 2262, which are all a `std.time.Timestamp` can hold.
+pub fn DateTime64.to_timestamp(t: DateTime64) -> Option<std.time.Timestamp> {
+    let ns_each: i64 = 1
+    for _ in t.precision..9 { ns_each *= 10 }
+    scaled(t.ticks, ns_each)
+}
+
+pub fn DateTimeNanos.to_timestamp(t: DateTimeNanos) -> std.time.Timestamp { std.time.Timestamp { ns: t.nanos } }
+
+priv fn scaled(value: i64, ns_each: i64) -> Option<std.time.Timestamp> {
+    if value > std.i64.MAX / ns_each || value < std.i64.MIN / ns_each { return .None }
+    .Some(std.time.Timestamp { ns: value * ns_each })
+}
+
+impl FromColumn for Date {
+    fn accepts(ty: Type) -> bool { ty is .Date }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> Date fails { Error } { Date { days: clickhouse.wire.read_u16_le(b, mut at)? } }
+}
+
+impl FromColumn for Date32 {
+    fn accepts(ty: Type) -> bool { ty is .Date32 }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> Date32 fails { Error } { Date32 { days: clickhouse.wire.read_i32_le(b, mut at)? } }
+}
+
+impl FromColumn for DateTime {
+    fn accepts(ty: Type) -> bool { ty is .DateTime { .. } }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> DateTime fails { Error } { DateTime { seconds: clickhouse.wire.read_u32_le(b, mut at)? } }
+}
+
+impl FromColumn for DateTimeMillis {
+    fn accepts(ty: Type) -> bool { ty is .DateTime64 { precision: 3, .. } }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> DateTimeMillis fails { Error } { DateTimeMillis { millis: clickhouse.wire.read_i64_le(b, mut at)? } }
+}
+
+impl FromColumn for DateTimeMicros {
+    fn accepts(ty: Type) -> bool { ty is .DateTime64 { precision: 6, .. } }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> DateTimeMicros fails { Error } { DateTimeMicros { micros: clickhouse.wire.read_i64_le(b, mut at)? } }
+}
+
+impl FromColumn for DateTimeNanos {
+    fn accepts(ty: Type) -> bool { ty is .DateTime64 { precision: 9, .. } }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> DateTimeNanos fails { Error } { DateTimeNanos { nanos: clickhouse.wire.read_i64_le(b, mut at)? } }
+}
+
+impl FromColumn for DateTime64 {
+    fn accepts(ty: Type) -> bool { ty is .DateTime64 { .. } }
+    @inline
+    fn read(ty: Type, b: [u8], mut at: u64) -> DateTime64 fails { Error } {
+        let .DateTime64 { precision, .. } = ty else { fail not_accepted() }
+        DateTime64 { ticks: clickhouse.wire.read_i64_le(b, mut at)?, precision }
+    }
+}

@@ -1,0 +1,215 @@
+namespace clickhouse.http
+
+priv const TAG: str = "zrmtxblasxwewbhe"
+priv const PLAIN_ERROR: str = "Code: 395. DB::Exception: no (version 24.10.2.80 (official build))\n"
+
+/// An error as servers that announce `TAG` write it.
+priv fn tagged_error() -> str {
+    "\r\n__exception__\r\n${TAG}\r\nCode: 395. DB::Exception: no (version 26.12.9.19 (official build))\n70 ${TAG}\r\n__exception__\r\n"
+}
+
+/// Adds a reply of `body`, delivered `chunk` bytes at a time (all at once for 0), that then breaks off
+/// when `broken`.
+priv fn stream_reply(body: [u8], chunk: u64, tagged: bool, broken: bool) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("X-ClickHouse-Format", "RowBinaryWithNamesAndTypes")?
+    if tagged { headers.set("X-ClickHouse-Exception-Tag", TAG)? }
+    http.ClientStubCtrl.set_chunk_size(chunk)
+    let kind = http.RequestError.BodyRead { detail: "connection closed" }
+    http.ClientStubCtrl.add_route(http.StubRoute.any(.Any, if broken {
+        http.StubReply.BodyErr { status: 200, headers, prefix: body.to_vec(), kind }
+    } else {
+        http.StubReply.Ok { status: 200, headers, body: body.to_vec() }
+    }))
+}
+
+/// Reads to the end, and returns how many rows came and how it ended.
+priv fn drain<T: clickhouse.Row>(c: Config) -> (u64, Option<Error>) needs { http.Client } {
+    let s = open_stream<T>(c, Query.new("SELECT 1")) catch { err => return (0, .Some(err)) }
+    defer s.close()
+    let rows: u64 = 0
+    loop {
+        match try s.next() {
+            .Ok(.Some(_)) => { rows += 1 },
+            .Ok(.None) => break (rows, .None),
+            .Err(err) => break (rows, .Some(err.clone())),
+        }
+    }
+}
+
+priv fn joined(a: [u8], b: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(a)
+    out.push_str(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "rows stream the same however the reply is split" {
+    let whole = items(3)
+    for chunk in 0..whole.len() + 1 {
+        for tagged in [false, true] {
+            provide { http.Client.Stub(.empty()) } {
+                stream_reply(whole, chunk, tagged, false)?
+                assert drain<Item>(config()) == (3, .None)
+                assert http.ClientStubCtrl.open_body_count() == 0
+            }
+        }
+    }
+}
+
+test "a stream does not wait for the query to finish, and has no total size limit" {
+    provide { http.Client.Stub(.empty()) } {
+        stream_reply(items(1), 0, false, false)?
+        let _ = drain<Item>(config())
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "http://db:8123/?default_format=RowBinaryWithNamesAndTypes"
+        assert sent[0].max_response_bytes == std.u64.MAX
+        assert sent[0].timeout.total_ms == 0
+    }
+}
+
+test "an error after some rows is reported after those rows, however it is split" {
+    let plain = joined(items(2), PLAIN_ERROR)
+    let tagged = joined(items(2), tagged_error())
+    for chunk in 0..80u64 {
+        provide { http.Client.Stub(.empty()) } {
+            stream_reply(plain, chunk, false, false)?
+            assert drain<Item>(config()) == (2, .Some(Error.Server { status: 200, code: 395, message: PLAIN_ERROR.trim() }))
+        }
+        // These servers break the connection after the error.
+        provide { http.Client.Stub(.empty()) } {
+            stream_reply(tagged, chunk, true, true)?
+            assert drain<Item>(config())
+                == (2, .Some(Error.Server { status: 200, code: 395, message: "Code: 395. DB::Exception: no (version 26.12.9.19 (official build))" }))
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "an error before the first row or in place of the header is reported" {
+    for rows in [items(0), []] {
+        provide { http.Client.Stub(.empty()) } {
+            stream_reply(joined(rows, PLAIN_ERROR), 5, false, false)?
+            let got = drain<Item>(config())
+            assert got.0 == 0
+            assert got.1 is .Some(Error.Server { code: 395, .. })
+        }
+    }
+}
+
+@derive(clickhouse.Row, Copy, Eq, Show)
+priv struct Byte { n: u8 }
+
+@derive(clickhouse.Row, Eq, Show)
+priv struct Words { s: str }
+
+/// A reply with one column called `name`, and `rows` already encoded.
+priv fn one_column(name: str, ty: str, rows: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    clickhouse.wire.write_varint(mut out, 1)
+    clickhouse.wire.write_bytes(mut out, name)
+    clickhouse.wire.write_bytes(mut out, ty)
+    out.push_bytes(rows)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "data that looks like an error is still data" {
+    for text in [PLAIN_ERROR, tagged_error()] {
+        let rows = std.bytes.Bytes.new()
+        for _ in 0..3u64 { clickhouse.wire.write_bytes(mut rows, text) }
+        for chunk in 0..40u64 {
+            for tagged in [false, true] {
+                provide { http.Client.Stub(.empty()) } {
+                    stream_reply(one_column("s", "String", rows.view_of()), chunk, tagged, false)?
+                    assert drain<Words>(config()) == (3, .None)
+                }
+            }
+        }
+    }
+    // Rows that end while they still could be the start of an error.
+    for text in ["Code: 395", "Code: 395. DB::Exception:", "\r\n__exception__\r\nzrm"] {
+        for chunk in [0u64, 1u64, 4u64] {
+            for tagged in [false, true] {
+                provide { http.Client.Stub(.empty()) } {
+                    stream_reply(one_column("n", "UInt8", text), chunk, tagged, false)?
+                    assert drain<Byte>(config()) == (text.len(), .None)
+                }
+            }
+        }
+    }
+}
+
+test "an error that arrives in pieces is never taken for one-byte rows" {
+    for chunk in 1..40u64 {
+        for tagged in [false, true] {
+            provide { http.Client.Stub(.empty()) } {
+                let body = joined(one_column("n", "UInt8", [1, 2]), if tagged { tagged_error() } else { PLAIN_ERROR })
+                stream_reply(body, chunk, tagged, tagged)?
+                let got = drain<Byte>(config())
+                assert got.0 == 2
+                assert got.1 is .Some(Error.Server { code: 395, .. })
+            }
+        }
+    }
+}
+
+test "a lost connection or a cut-off reply is never the end of the rows" {
+    let whole = items(2)
+    provide { http.Client.Stub(.empty()) } {
+        stream_reply(whole, 7, false, true)?
+        let got = drain<Item>(config())
+        assert got.0 == 2
+        assert got.1 is .Some(Error.Transport { .. })
+    }
+    provide { http.Client.Stub(.empty()) } {
+        stream_reply(whole.view_of()[0..whole.len() - 1], 7, false, false)?
+        assert drain<Item>(config()) == (1, .Some(Error.Decode { row: 1, err: clickhouse.Error.Truncated }))
+    }
+}
+
+test "a stream that failed keeps failing" {
+    let bad = items(1)
+    bad.push(1)
+    provide { http.Client.Stub(.empty()) } {
+        stream_reply(bad, 0, false, false)?
+        let s = open_stream<Item>(config(), Query.new("SELECT 1"))?
+        defer s.close()
+        assert s.next()? is .Some(_)
+        assert (try s.next()).err() is .Some(Error.Decode { .. })
+        assert (try s.next()).err() is .Some(Error.Usage { .. })
+    }
+}
+
+test "only a single row counts against the size limit" {
+    let c = config()
+    c.max_reply_bytes = 64
+    provide { http.Client.Stub(.empty()) } {
+        stream_reply(items(100), 16, false, false)?
+        assert drain<Item>(c) == (100, .None)
+    }
+    let long = std.bytes.Bytes.new()
+    let text: Vec<u8> = Vec.filled(200, 'x')
+    clickhouse.wire.write_bytes(mut long, text)
+    provide { http.Client.Stub(.empty()) } {
+        stream_reply(one_column("s", "String", long.view_of()), 16, false, false)?
+        assert drain<Words>(c).1 is .Some(Error.Reply { kind: http.ResponseError.BodyTooLarge { .. } })
+    }
+}
+
+test "for_each stops when asked, and refused queries say why" {
+    provide { http.Client.Stub(.empty()) } {
+        stream_reply(items(10), 0, false, false)?
+        let seen: u64 = 0
+        for_each<Item>(config(), Query.new("SELECT 1")) { row =>
+            seen += 1
+            if row.id == 3 { Flow.Stop } else { Flow.Continue }
+        }?
+        assert seen == 4
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+    provide { http.Client.Stub(.empty()) } {
+        reply(500, [("X-ClickHouse-Exception-Code", "62")], std.bytes.of_str("Code: 62. bad"))?
+        assert drain<Item>(config()) == (0, .Some(Error.Server { status: 500, code: 62, message: "Code: 62. bad" }))
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}

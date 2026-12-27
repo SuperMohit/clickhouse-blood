@@ -1,0 +1,80 @@
+/// The compile-time half of deriving `FromColumn` and `ToColumn` for enums.
+namespace clickhouse
+
+/// Each variant with ClickHouse's name for it.
+priv struct NamedVariant { variant: str, name: str }
+
+priv fn named_variants(s: std.meta.Schema) -> Vec<NamedVariant> fails { std.meta.Refused } {
+    let variants = match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Enum { linear: false, variants } => variants,
+        _ => fail refuse("", "column types can only be derived for an enum that is not linear"),
+    }
+    if variants.len() == 0 { fail refuse("", "the enum needs at least one variant") }
+    let out: Vec<NamedVariant> = []
+    for v in variants {
+        if v.fields.len() != 0 { fail refuse(v.name, "a variant of an enum column cannot have fields") }
+        let name = std.meta.attr_str(v.attrs, "name", v.name)?
+        for seen in out {
+            if seen.name == name { fail refuse(v.name, "two variants are called `${name}`") }
+        }
+        out.push(NamedVariant { variant: v.name.clone(), name })
+    }
+    out
+}
+
+priv fn build_enum_from_column(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let variants = named_variants(s)?
+    let enum_accepts = std.meta.declared_use(s, "clickhouse.internal.enum_accepts")?
+    let read_enum = std.meta.declared_use(s, "clickhouse.internal.read_enum")?
+    let unknown_enum = std.meta.declared_use(s, "clickhouse.internal.unknown_enum")?
+    let b = std.meta.builder(s)
+    // Both functions number their parameters from 0.
+    let p0 = std.meta.param(mut b, 0)
+    let p1 = std.meta.param(mut b, 1)
+    let p2 = std.meta.param(mut b, 2)
+    let names: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        names.push(std.meta.str_lit(mut b, v.name))
+        let unit = std.meta.enum_unit(mut b, s.target, v.variant)
+        arms.push(std.meta.arm(mut b, std.meta.str_pat(mut b, v.name), unit))
+    }
+    let accepts_body: std.meta.Expr = quote { $enum_accepts($p0, [..$names]) }
+    let read_body: std.meta.Expr = quote { match $read_enum($p0, $p1, mut $p2)? { ..$arms, _ => $unknown_enum()? } }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "accepts", overflow: std.meta.OverflowMode.Default, body: accepts_body },
+        std.meta.ImplFn { name: "read", overflow: std.meta.OverflowMode.Default, body: read_body },
+    ])
+}
+
+/// Writes `clickhouse.FromColumn` for an enum; named by the trait's `@deriver`.
+@budget(max_steps: 4000000)
+pub fn derive_enum_from_column(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build_enum_from_column(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn build_enum_to_column(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let variants = named_variants(s)?
+    let write_enum = std.meta.declared_use(s, "clickhouse.internal.write_enum")?
+    let b = std.meta.builder(s)
+    let value = std.meta.param(mut b, 0)
+    let ty = std.meta.param(mut b, 1)
+    let out = std.meta.param(mut b, 2)
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.variant, "v_", [])
+        arms.push(std.meta.arm(mut b, pat, std.meta.str_lit(mut b, v.name)))
+    }
+    let body: std.meta.Expr = quote { $write_enum(match $value { ..$arms }, $ty, mut $out)? }
+    std.meta.emit(b, [std.meta.ImplFn { name: "write", overflow: std.meta.OverflowMode.Default, body }])
+}
+
+/// Writes `clickhouse.ToColumn` for an enum; named by the trait's `@deriver`.
+@budget(max_steps: 4000000)
+pub fn derive_enum_to_column(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build_enum_to_column(s)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

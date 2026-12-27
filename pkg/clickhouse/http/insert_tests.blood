@@ -1,0 +1,197 @@
+namespace clickhouse.http
+
+@derive(clickhouse.Row, clickhouse.InsertRow)
+priv struct Coded { id: u64, code: std.bytes.Bytes }
+
+/// What `DESCRIBE TABLE` replies, as (name, type, default kind).
+priv fn described(columns: [(str, str, str)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    clickhouse.wire.write_varint(mut out, 3)
+    for text in ["name", "type", "default_type", "String", "String", "String"] { clickhouse.wire.write_bytes(mut out, text) }
+    for c in columns {
+        clickhouse.wire.write_bytes(mut out, c.0)
+        clickhouse.wire.write_bytes(mut out, c.1)
+        clickhouse.wire.write_bytes(mut out, c.2)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv const CODED: [(str, str, str); 3] = [("extra", "UInt64", "ALIAS"), ("code", "FixedString(2)", ""), ("id", "UInt64", "")]
+
+priv fn coded(id: u64, code: str) -> Coded {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(code)
+    Coded { id, code: raw }
+}
+
+/// Opens an inserter against a stub that then accepts every insert.
+priv fn ready(options: InsertOptions) -> Inserter<Coded> needs { http.Client, http.ClientStubCtrl } fails { http.InvalidHeader, Error } {
+    reply(200, ROWS, described(CODED))?
+    let s = open_inserter<Coded>(config(), "co`d\\ed", options)?
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on(.Post, .Any, 200, "")
+    s
+}
+
+/// The ids in each request that was sent.
+priv fn sent_ids() -> Vec<Vec<u64>> needs { http.ClientStubCtrl } fails { clickhouse.Error } {
+    let out: Vec<Vec<u64>> = []
+    for req in http.ClientStubCtrl.requests() {
+        let ids: Vec<u64> = []
+        if req.body is .Bytes { data } {
+            let at: u64 = 0
+            let h = clickhouse.Header.read(data, mut at)?
+            let d = clickhouse.Decoder.new<Coded>(h)?
+            while at < data.len() { ids.push(d.read(data, mut at)?.id) }
+        }
+        out.push(ids)
+    }
+    out
+}
+
+test "an insert asks for the types, then sends names, types and rows" {
+    provide { http.Client.Stub(.empty()) } {
+        reply(200, ROWS, described(CODED))?
+        let options = InsertOptions { database: "shop", settings: [("async_insert", "1")] }
+        assert insert<Coded>(config(), "co`d\\ed", [coded(1, "ab"), coded(2, "c")], options)? == 2
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[0].body is .Text { data } && data == "DESCRIBE TABLE `shop`.`co\\`d\\\\ed`"
+        assert sent[1].url.contains("&async_insert=1&query=INSERT%20INTO%20%60shop%60.")
+        assert sent[1].url.ends_with("%20%28%60id%60%2C%20%60code%60%29%20FORMAT%20RowBinaryWithNamesAndTypes")
+        assert sent[1].body is .Bytes { data } && std.bytes.eq(data, b"\x02\x02id\x04code\x06UInt64\x0eFixedString(2)\x01\x00\x00\x00\x00\x00\x00\x00ab\x02\x00\x00\x00\x00\x00\x00\x00c\x00")
+    }
+}
+
+test "batches are limited by rows and by bytes" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = ready(InsertOptions { max_rows: 2 })?
+        defer s.close()?
+        for i in 0..5u64 { s.write(coded(i, "ab"))? }
+        assert sent_ids()? == [[0, 1], [2, 3]]
+        s.flush()?
+        s.flush()?
+        assert sent_ids()? == [[0, 1], [2, 3], [4]]
+        s.flush()?
+        assert s.sent_rows() == 5
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+    provide { http.Client.Stub(.empty()) } {
+        // The names and types take 31 bytes, and each row 10.
+        let s = ready(InsertOptions { max_bytes: 51 })?
+        defer s.close()?
+        for i in 0..5u64 { s.write(coded(i, "ab"))? }
+        s.flush()?
+        assert s.sent_rows() == 5
+        assert sent_ids()? == [[0, 1], [2, 3], [4]]
+    }
+}
+
+test "a failed batch is kept and sent again unchanged, under the same token" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = ready(InsertOptions { max_rows: 2, dedup_token: "job" })?
+        defer s.close()?
+        s.write(coded(0, "ab"))?
+        s.write(coded(1, "ab"))?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, .Any, .BodyRead { detail: "gone" })
+        assert (try s.write(coded(2, "ab"))).err() is .Some(Error.Transport { .. })
+        assert (try s.flush()).err() is .Some(Error.Transport { .. })
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, 200, "")
+        s.write(coded(3, "ab"))?
+        s.flush()?
+        assert s.sent_rows() == 3
+        assert sent_ids()? == [[0, 1], [0, 1], [0, 1], [3]]
+        let tokens = [r.url.contains("insert_deduplication_token=job-0&") for r in http.ClientStubCtrl.requests()]
+        assert tokens == [true, true, true, false]
+        assert http.ClientStubCtrl.requests()[3].url.contains("insert_deduplication_token=job-1&")
+    }
+}
+
+test "a part-full batch that failed takes no more rows until it is sent" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = ready(InsertOptions {})?
+        defer s.close()?
+        s.write(coded(0, "ab"))?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, 500, "Code: 241")
+        assert (try s.flush()).err() is .Some(Error.Server { status: 500, .. })
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, 200, "")
+        s.write(coded(1, "ab"))?
+        s.flush()?
+        assert s.sent_rows() == 2
+        assert sent_ids()? == [[0], [0], [1]]
+    }
+}
+
+test "a bad row is refused by number, and the others still go" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = ready(InsertOptions { max_rows: 1 })?
+        defer s.close()?
+        s.write(coded(0, "ab"))?
+        assert (try s.write(coded(1, "abc"))).err() is .Some(Error.Encode { row: 1, err: clickhouse.Error.BadValue { .. } })
+        s.write(coded(2, "ab"))?
+        s.flush()?
+        assert s.sent_rows() == 2
+        assert sent_ids()? == [[0], [2]]
+    }
+}
+
+test "a batch the server refuses can be dropped, and its token is not used again" {
+    provide { http.Client.Stub(.empty()) } {
+        let s = ready(InsertOptions { dedup_token: "job" })?
+        defer s.close()?
+        s.write(coded(0, "ab"))?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, 500, "no")
+        assert (try s.flush()).err() is .Some(Error.Server { .. })
+        s.discard()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Any, 200, "")
+        s.write(coded(1, "ab"))?
+        s.flush()?
+        assert s.sent_rows() == 1
+        assert sent_ids()? == [[0], [1]]
+        assert http.ClientStubCtrl.requests()[1].url.contains("insert_deduplication_token=job-1&")
+    }
+}
+
+priv fn forget_flush(row: Coded) needs { http.Client } fails { Error } {
+    let s = open_inserter<Coded>(config(), "t")?
+    defer s.close()?
+    s.write(row)?
+}
+
+test "rows that were never sent are an error, which does not hide an earlier one" {
+    provide { http.Client.Stub(.empty()) } {
+        reply(200, ROWS, described(CODED))?
+        assert (try forget_flush(coded(0, "ab"))).err() is .Some(Error.Usage { .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+    provide { http.Client.Stub(.empty()) } {
+        reply(200, ROWS, described(CODED))?
+        let rows = [coded(0, "ab"), coded(1, "abc")]
+        assert (try insert<Coded>(config(), "t", rows)).err() is .Some(Error.Encode { row: 1, .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "wrong use of inserts sends no rows" {
+    provide { http.Client.Stub(.empty()) } {
+        assert (try insert<Coded>(config(), "", [])).err() is .Some(Error.Usage { .. })
+        let token = InsertOptions { settings: [("insert_deduplication_token", "x")] }
+        assert (try insert<Coded>(config(), "t", [], token)).err() is .Some(Error.Usage { .. })
+        assert http.ClientStubCtrl.request_count() == 0
+        for kind in ["MATERIALIZED", "ALIAS"] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            reply(200, ROWS, described([("id", "UInt64", ""), ("code", "FixedString(2)", kind.clone())]))?
+            assert (try insert<Coded>(config(), "t", [coded(1, "a")])).err()
+                == .Some(Error.Table { err: clickhouse.Error.MissingColumn { name: "code" } })
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}

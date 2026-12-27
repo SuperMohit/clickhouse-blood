@@ -1,0 +1,74 @@
+/// Dates at the edges of their ranges, captured from ClickHouse 24.10. `tests/fixtures/dates.sql` is the
+/// query, and `dates.rowbinary` beside it holds the same bytes as `captured_dates`.
+namespace clickhouse
+
+priv fn captured_dates() -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded("09016403643332026474026d73027573026e7303666172046c697374046e6f6e65044461746506446174653332184461")?
+    let _ = out.push_hex_decoded("746554696d652827417369612f4b6f6c6b6174612729144461746554696d65363428332c202755544327291444617465")?
+    let _ = out.push_hex_decoded("54696d65363428362c20275554432729144461746554696d65363428392c20275554432729144461746554696d653634")?
+    let _ = out.push_hex_decoded("28332c202755544327291b4172726179284461746554696d65363428332c20275554432729290e4e756c6c61626c6528")?
+    let _ = out.push_hex_decoded("4461746529ffffd1d60100a7b2ffff01dc01aefdfdffffffffffffffffffffffffffffffffff7fff775fa67809000001")?
+    let _ = out.push_hex_decoded("2edb20c88c01000001")?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(clickhouse.Row, clickhouse.InsertRow)
+priv struct Dates {
+    d: Date
+    d32: Date32
+    dt: DateTime
+    ms: DateTimeMillis
+    us: DateTimeMicros
+    ns: DateTimeNanos
+    far: DateTimeMillis
+    list: Vec<DateTimeMillis>
+    none: Option<Date>
+}
+
+test "dates from a real server convert to the times that were asked for" {
+    let b = captured_dates()?
+    let at: u64 = 0
+    let h = Header.read(b, mut at)?
+    let d = Decoder.new<Dates>(h)?
+    let row = d.read(b, mut at)?
+    assert at == b.len()
+    assert std.time.format_date(row.d.to_civil()) == "2149-06-06"
+    assert std.time.format_date(row.d32.to_civil()) == "2299-12-31"
+    // 06:28:15 in Kolkata is 00:58:15 UTC.
+    assert row.dt.to_timestamp().ns == std.time.parse_rfc3339("2106-02-07T00:58:15Z")?.ns
+    assert row.ms.to_timestamp() is .Some(ms) && ms.ns == std.time.parse_rfc3339("1900-01-01T00:00:00.001Z")?.ns
+    assert row.us == DateTimeMicros { micros: -1 }
+    assert row.us.to_timestamp() is .Some(us) && us.ns == -1000
+    assert row.ns.to_timestamp().ns == std.i64.MAX
+    assert row.far == DateTimeMillis { millis: 10413791999999 }
+    assert row.far.to_timestamp() is .None
+    assert row.list == [DateTimeMillis { millis: 1704164645678 }]
+    assert row.none == .None
+}
+
+test "only the exact date type and precision is accepted" {
+    let names: Vec<str> = [
+        "Date", "Date32", "DateTime('UTC')", "DateTime64(3)", "DateTime64(6, 'UTC')", "DateTime64(9)", "DateTime64(0)",
+        "UInt16", "UInt32", "Int32", "Int64",
+    ]
+    for i in 0..names.len() {
+        let ty = Type.parse(names[i])?
+        assert accepts_column<Date>(ty) == (i == 0)
+        assert accepts_column<Date32>(ty) == (i == 1)
+        assert accepts_column<DateTime>(ty) == (i == 2)
+        assert accepts_column<DateTimeMillis>(ty) == (i == 3)
+        assert accepts_column<DateTimeMicros>(ty) == (i == 4)
+        assert accepts_column<DateTimeNanos>(ty) == (i == 5)
+    }
+}
+
+test "conversion to a timestamp is exact up to the last value that fits" {
+    let last = std.i64.MAX / 1_000_000
+    let first = std.i64.MIN / 1_000_000
+    assert DateTimeMillis { millis: last }.to_timestamp() is .Some(a) && a.ns == last * 1_000_000
+    assert DateTimeMillis { millis: last + 1 }.to_timestamp() is .None
+    assert DateTimeMillis { millis: first }.to_timestamp() is .Some(z) && z.ns == first * 1_000_000
+    assert DateTimeMillis { millis: first - 1 }.to_timestamp() is .None
+    assert DateTime { seconds: std.u32.MAX }.to_timestamp().ns == 4_294_967_295_000_000_000
+}

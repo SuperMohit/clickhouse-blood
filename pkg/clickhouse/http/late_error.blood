@@ -1,0 +1,74 @@
+/// Finding a query's error in a reply that has already started with `200 OK`.
+///
+/// Once rows are on their way ClickHouse cannot change the status, so it writes the error after them.
+/// On 24.10 and 26.12 it always follows a whole row, for every kind of failure tried, so it is enough to
+/// look where a row would start. Data that merely contains such text has it inside a row.
+///
+/// Newer servers mark the error with a random tag that they announce in the headers, then break the
+/// connection:
+///
+///     \r\n__exception__\r\n<tag>\r\n<message>\r\n<message length> <tag>\r\n__exception__\r\n
+///
+/// Older ones write only the message, `Code: 395. DB::Exception: ...`, and end the reply normally.
+namespace clickhouse.http
+
+/// What the bytes where a row would start are.
+@derive(Copy, Eq, Show)
+priv enum RowStart {
+    Row
+    /// The start of an error, which so far could also be a row. More bytes will tell.
+    Unclear
+    /// An error whose message starts `skip` bytes on.
+    Failed { skip: u64 }
+}
+
+/// Classifies `b`, which begins where a row would. `tag` is empty when the server announced none.
+priv fn classify(b: [u8], tag: str) -> RowStart {
+    if tag == "" { return classify_plain(b) }
+    // Nearly every row differs in its first two bytes, so build the marker only for the rest.
+    if b.len() > 0 && b[0] != '\r' { return .Row }
+    if b.len() > 1 && b[1] != '\n' { return .Row }
+    let marker = "\r\n__exception__\r\n${tag}\r\n"
+    let want: [u8] = marker
+    let n = std.num.min(b.len(), want.len())
+    if !std.bytes.eq(b[0..n], want[0..n]) { return .Row }
+    if n < want.len() { .Unclear } else { .Failed { skip: want.len() } }
+}
+
+/// Matches `Code: `, one to five digits, and `. DB::Exception: `.
+priv fn classify_plain(b: [u8]) -> RowStart {
+    let before: [u8] = "Code: "
+    let after: [u8] = ". DB::Exception: "
+    let n = std.num.min(b.len(), before.len())
+    for i in 0..n {
+        if b[i] != before[i] { return .Row }
+    }
+    if n < before.len() { return .Unclear }
+    let at = n
+    while at < b.len() && at < n + 5 && b[at] >= '0' && b[at] <= '9' { at += 1 }
+    if at == b.len() { return .Unclear }
+    if at == n { return .Row }
+    let rest = std.num.min(b.len() - at, after.len())
+    if !std.bytes.eq(b[at..at + rest], after[0..rest]) { return .Row }
+    if rest < after.len() { .Unclear } else { .Failed { skip: 0 } }
+}
+
+/// The error for message bytes `raw`, which may be cut short.
+priv fn late_error(raw: [u8], tag: str) -> Error {
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(raw)
+    let text = std.bytes.Bytes.into_str_lossy(move copy)
+    if tag != "" {
+        if (try text.find("\r\n__exception__")).ok() is .Some(end) { text = text[0..end].clone() }
+        if text.ends_with(" ".concat(tag)) {
+            // The line before the closing marker holds the length and the tag.
+            if (try text.rfind("\n")).ok() is .Some(end) { text = text[0..end].clone() }
+        }
+    }
+    let message = text.trim().clone()
+    let digits: [u8] = message
+    let end: u64 = 6
+    while end < digits.len() && digits[end] >= '0' && digits[end] <= '9' { end += 1 }
+    let code = if message.starts_with("Code: ") { parse_code(message[6..end]) } else { 0 }
+    Error.Server { status: 200, code, message }
+}

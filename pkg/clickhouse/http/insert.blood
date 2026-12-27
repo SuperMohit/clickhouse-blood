@@ -1,0 +1,167 @@
+/// Inserting rows in batches, one request for each batch.
+///
+/// ClickHouse stores a batch in pieces of up to about a million rows, split again by partition, and each
+/// piece is stored whole or not at all. So a batch that fails may have been stored in part.
+namespace clickhouse.http
+
+/// How `insert` and `open_inserter` split and send rows.
+pub struct InsertOptions {
+    /// The table's database. When empty, `Config.database` or else the user's default.
+    pub database: str = ""
+    /// A batch is sent once it holds this many rows.
+    pub max_rows: u64 = 100_000
+    /// A batch is sent once it holds this many bytes. One more row may take it over.
+    pub max_bytes: u64 = 16_777_216
+    /// When set, batch `n` (from 0) carries the token `<dedup_token>-<n>`, and a table that keeps tokens
+    /// ignores one it has already stored. Use a new value for new rows, or they are ignored as well.
+    pub dedup_token: str = ""
+    /// ClickHouse settings, such as `("async_insert", "1")`.
+    pub settings: Vec<(str, str)> = []
+}
+
+/// Collects rows and sends them in batches. Write `defer s.close()?` after opening it, and call `flush`
+/// after the last row.
+pub linear struct Inserter<T> {
+    priv config: Config
+    priv options: InsertOptions
+    priv sql: str
+    priv encoder: clickhouse.Encoder<T>
+    /// The column names and types, then the rows waiting to be sent.
+    priv batch: std.bytes.Bytes
+    priv header_len: u64
+    priv rows: u64
+    /// Sending this batch failed, so it must not change before it is sent again.
+    priv unsent: bool
+    /// Rows in the batches that the server confirmed.
+    priv sent: u64
+    /// Counts batches that were sent or dropped, so that no two share a token.
+    priv batch_number: u64
+}
+
+/// Inserts `rows` into `table` and returns how many there were. When it fails, earlier batches have
+/// already been stored; use an `Inserter` to be able to carry on.
+pub fn insert<T: clickhouse.Row + clickhouse.InsertRow>(c: Config, table: str, rows: [T], options: InsertOptions = InsertOptions {}) -> u64 needs { http.Client } fails { Error } {
+    let s = open_inserter<T>(c, table, options)?
+    defer s.close()?
+    for row in rows {
+        s.write(row)?
+    }
+    s.flush()?
+    s.sent_rows()
+}
+
+/// Prepares to insert into `table`, given by its plain name, after asking the server for its column
+/// types. The user needs the `INSERT` right on the whole table, or `SHOW COLUMNS` as well.
+///
+/// Columns that `T` does not have get their defaults.
+pub fn open_inserter<T: clickhouse.Row>(c: Config, table: str, options: InsertOptions = InsertOptions {}) -> Inserter<T> needs { http.Client } fails { Error } {
+    if table == "" { fail Error.Usage { detail: "the table name is empty" } }
+    for s in options.settings {
+        if s.0 == "insert_deduplication_token" {
+            fail Error.Usage { detail: "set InsertOptions.dedup_token, so that each batch gets its own token" }
+        }
+    }
+    let target = quote_name(table)
+    if options.database != "" { target = "${quote_name(options.database)}.$target" }
+    let found = fetch_all<Described>(c, Query.new("DESCRIBE TABLE $target"))?
+    let columns: Vec<clickhouse.TableColumn> = []
+    for d in found {
+        // The server computes these, and refuses to be given them.
+        if d.kind == "MATERIALIZED" || d.kind == "ALIAS" { continue }
+        columns.push(clickhouse.TableColumn { name: d.name.clone(), type_name: d.type_name.clone() })
+    }
+    let encoder = clickhouse.Encoder.new<T>(columns) catch { err => fail Error.Table { err } }
+    let names = ""
+    for name in encoder.column_names() {
+        if names != "" { names.push(", ") }
+        names.push(quote_name(name))
+    }
+    let batch = std.bytes.Bytes.new()
+    encoder.write_header(mut batch)
+    let header_len = batch.len()
+    Inserter {
+        config: c.clone(),
+        options: options.clone(),
+        sql: "INSERT INTO $target ($names) FORMAT $FORMAT",
+        encoder, batch, header_len,
+        rows: 0, unsent: false, sent: 0, batch_number: 0,
+    }
+}
+
+@derive(clickhouse.Row)
+priv struct Described {
+    name: str
+    @clickhouse.Row(column: "type") type_name: str
+    @clickhouse.Row(column: "default_type") kind: str
+}
+
+/// Adds `row`, first sending the batch if it is full. When this fails, `row` was not added: after
+/// `Encode` carry on with the next row, and after any other error the batch is kept, as in `flush`.
+pub fn Inserter.write<T: clickhouse.InsertRow>(mut s: Inserter<T>, row: T) needs { http.Client } fails { Error } {
+    if s.unsent || s.rows >= s.options.max_rows || s.batch.len() >= s.options.max_bytes { s.flush()? }
+    s.encoder.write(row, mut s.batch) catch { err => fail Error.Encode { row: s.sent + s.rows, err } }
+    s.rows += 1
+}
+
+/// Sends the rows added so far. When this fails they are kept, and the next `flush` or `write`
+/// sends exactly the same batch again.
+///
+/// After `Transport` or `Reply` the server may have stored the batch all the same, so sending it again
+/// can store its rows twice, unless `dedup_token` is set and the table keeps tokens.
+pub fn Inserter.flush<T>(mut s: Inserter<T>) needs { http.Client } fails { Error } {
+    if s.rows == 0 { return }
+    s.unsent = true
+    let q = Query { sql: "", params: [], settings: s.options.settings.clone() }
+    if s.options.dedup_token != "" {
+        q.settings.push(("insert_deduplication_token", "${s.options.dedup_token}-${s.batch_number}"))
+    }
+    let req = build_request(s.config, q, .Buffered)?
+    // Apart from the rows: the server skips spaces and newlines after SQL, and a row can start with one.
+    push_pair(mut req.url, "query", s.sql)
+    req = req.with_bytes_body(std.bytes.Bytes.into_vec(std.mem.take(mut s.batch)))
+    let result = try send_request(req)
+    // The request only borrowed the batch, so take it back instead of keeping a copy.
+    let http.ClientRequest { body, .. } = move req
+    if move body is .Bytes { data } { s.batch = std.bytes.Bytes.from_vec(move data) }
+    let _ = result?
+    s.sent += s.rows
+    s.batch_number += 1
+    s.start_batch()
+}
+
+/// Drops the rows that have not been sent, for example a batch that the server keeps refusing.
+pub fn Inserter.discard<T>(mut s: Inserter<T>) {
+    // The server may have stored the batch and kept its token, so the next one needs another.
+    if s.unsent { s.batch_number += 1 }
+    s.start_batch()
+}
+
+/// How many rows the server has confirmed.
+pub fn Inserter.sent_rows<T>(s: Inserter<T>) -> u64 { s.sent }
+
+/// Ends the insert. Fails `Usage` when rows are left that were neither sent with `flush` nor dropped
+/// with `discard`. In `defer s.close()?` that never hides an error that is already on its way.
+pub fn Inserter.close<T>(move s: Inserter<T>) fails { Error } {
+    let Inserter { rows, .. } = move s
+    if rows > 0 { fail Error.Usage { detail: "$rows rows were added but never sent: call flush before close" } }
+}
+
+priv fn Inserter.start_batch<T>(mut s: Inserter<T>) {
+    s.batch.truncate(s.header_len)
+    s.rows = 0
+    s.unsent = false
+}
+
+/// `name` as an identifier, whatever characters it has.
+priv fn quote_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let raw: [u8] = name
+    out.push_byte('`')
+    for c in raw {
+        if c == '`' || c == '\\' { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.push_byte('`')
+    // Only whole ASCII bytes were added, so the text is still UTF-8.
+    std.bytes.Bytes.into_str_lossy(move out)
+}

@@ -1,0 +1,14 @@
+SELECT
+ toDecimal32('-1.05', 2) AS d32, toDecimal64('123456789012.345678', 6) AS d64,
+ toDecimal128('-0.00000000000000000001', 20) AS d128,
+ toDecimal256('12345678901234567890123456789012345678901234567890.5', 1) AS d256,
+ toInt128('-170141183460469231731687303715884105728') AS i128, toUInt128('340282366920938463463374607431768211455') AS u128,
+ toInt256('-57896044618658097711785492504343953926634992332820282019728792003956564819968') AS i256,
+ toUInt256('115792089237316195423570985008687907853269984665640564039457584007913129639935') AS u256,
+ toIPv4('192.168.1.20') AS ip4, toIPv6('2001:db8::ff00:42:8329') AS ip6, toIPv6('::ffff:10.0.0.1') AS mapped,
+ map('a', 1, 'b', 2)::Map(String, UInt8) AS m, map('k', [1, 2])::Map(LowCardinality(String), Array(UInt8)) AS ml,
+ (7, 'x')::Tuple(UInt8, String) AS t, (1, 'n')::Tuple(id UInt64, `odd ``name` Nullable(String)) AS named,
+ [(1, 2)]::Array(Tuple(a UInt8, b UInt8)) AS ta,
+ toDateTime64('2024-01-02 03:04:05', 0, 'UTC') AS s0, toFixedString('ab', 3) AS fs,
+ map()::Map(String, String) AS empty
+FORMAT RowBinaryWithNamesAndTypes

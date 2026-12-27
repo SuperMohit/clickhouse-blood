@@ -1,0 +1,24 @@
+/// Errors raised while parsing ClickHouse types, matching columns and reading RowBinary data.
+namespace clickhouse
+
+/// Why bytes or a type name could not be read.
+@derive(Eq, Show)
+pub enum Error {
+    /// The input ends before the value does. When streaming, read more bytes and retry from the
+    /// start of the row; at the end of the stream it means the reply was cut off.
+    Truncated
+    /// The bytes can never be a valid value, however many more arrive.
+    Malformed { detail: str }
+    /// A type name that does not follow ClickHouse's grammar. `at` is a byte offset into it.
+    BadType { name: str, at: u64 }
+    /// A real ClickHouse type this version cannot read yet.
+    UnsupportedType { name: str }
+    /// The result has no column for a row field that wants `name`.
+    MissingColumn { name: str }
+    /// The result has several columns called `name`, so a row field cannot choose one.
+    DuplicateColumn { name: str }
+    /// Column `name` has type `found`, which the row field's type does not accept.
+    ColumnType { name: str, found: Type }
+    /// A value that its column cannot hold, such as text longer than its `FixedString`.
+    BadValue { detail: str }
+}

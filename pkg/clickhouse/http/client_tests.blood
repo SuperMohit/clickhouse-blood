@@ -1,0 +1,127 @@
+namespace clickhouse.http
+
+@derive(clickhouse.Row, Eq, Show)
+priv struct Item { id: u64, name: str }
+
+priv fn config() -> Config { Config { url: "http://db:8123", user: "ann", password: "s3cret", database: "shop" } }
+
+/// A reply holding `rows` items.
+priv fn items(rows: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    clickhouse.wire.write_varint(mut out, 2)
+    for text in ["id", "name", "UInt64", "String"] { clickhouse.wire.write_bytes(mut out, text) }
+    for i in 0..rows {
+        out.push_u64_le(i)
+        clickhouse.wire.write_bytes(mut out, "item $i")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn reply(status: u16, headers: [(str, str)], move body: Vec<u8>) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    for pair in headers { h.set(pair.0, pair.1)? }
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, status, move h, move body))
+}
+
+priv const ROWS: [(str, str); 1] = [("X-ClickHouse-Format", "RowBinaryWithNamesAndTypes")]
+
+test "rows arrive as structs" {
+    provide { http.Client.Stub(.empty()) } {
+        reply(200, ROWS, items(2))?
+        let rows = fetch_all<Item>(config(), Query.new("SELECT id, name FROM items"))?
+        assert rows == [Item { id: 0, name: "item 0" }, Item { id: 1, name: "item 1" }]
+    }
+}
+
+test "a request keeps SQL, parameters and secrets in their own places" {
+    provide { http.Client.Stub(.empty()) } {
+        reply(200, ROWS, items(0))?
+        let q = Query.new("SELECT {s:String}")
+            .with_param("s", "a\\b\t&c=d\n é")
+            .with_null_param("n")
+            .with_setting("max_threads", "2")
+        let _ = fetch_all<Item>(config(), q)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].body is .Text { data } && data == "SELECT {s:String}"
+        assert sent[0].url == "http://db:8123/?wait_end_of_query=1&default_format=RowBinaryWithNamesAndTypes&max_threads=2&param_s=a%5C%5Cb%5Ct%26c%3Dd%5Cn%20%C3%A9&param_n=%5CN"
+        assert sent[0].headers.get("X-ClickHouse-User") == .Some("ann")
+        assert sent[0].headers.get("X-ClickHouse-Key") == .Some("s3cret")
+        assert sent[0].headers.get("X-ClickHouse-Database") == .Some("shop")
+    }
+}
+
+test "one row, no rows and too many rows" {
+    let q = Query.new("SELECT 1")
+    provide { http.Client.Stub(.empty()) } {
+        reply(200, ROWS, items(1))?
+        assert fetch_one<Item>(config(), q)?.name == "item 0"
+        assert fetch_optional<Item>(config(), q)? is .Some(_)
+    }
+    provide { http.Client.Stub(.empty()) } {
+        reply(200, ROWS, items(0))?
+        assert (try fetch_one<Item>(config(), q)).err() == .Some(Error.NoRows)
+        assert fetch_optional<Item>(config(), q)? == .None
+    }
+    provide { http.Client.Stub(.empty()) } {
+        reply(200, ROWS, items(2))?
+        assert (try fetch_one<Item>(config(), q)).err() == .Some(Error.TooManyRows)
+    }
+}
+
+test "a server error keeps ClickHouse's code and message, whatever the status" {
+    for status in [500u16, 200u16] {
+        provide { http.Client.Stub(.empty()) } {
+            reply(status, [("X-ClickHouse-Exception-Code", "395")], std.bytes.of_str("Code: 395. DB::Exception: no\n"))?
+            let want = Error.Server { status, code: 395, message: "Code: 395. DB::Exception: no" }
+            assert (try fetch_all<Item>(config(), Query.new("SELECT 1"))).err() == .Some(want.clone())
+            assert (try execute(config(), Query.new("DROP TABLE x"))).err() == .Some(want)
+        }
+    }
+    provide { http.Client.Stub(.empty()) } {
+        reply(502, [], std.bytes.of_str("bad gateway"))?
+        assert (try execute(config(), Query.new("SELECT 1"))).err()
+            == .Some(Error.Server { status: 502, code: 0, message: "bad gateway" })
+    }
+}
+
+test "a damaged reply is never returned as rows" {
+    let whole = items(2)
+    provide { http.Client.Stub(.empty()) } {
+        reply(200, ROWS, whole.view_of()[0..whole.len() - 1].to_vec())?
+        assert (try fetch_all<Item>(config(), Query.new("SELECT 1"))).err()
+            == .Some(Error.Decode { row: 1, err: clickhouse.Error.Truncated })
+    }
+    provide { http.Client.Stub(.empty()) } {
+        reply(200, [("X-ClickHouse-Format", "JSONEachRow")], std.bytes.of_str("{}"))?
+        assert (try fetch_all<Item>(config(), Query.new("SELECT 1 FORMAT JSONEachRow"))).err()
+            == .Some(Error.WrongFormat { found: "JSONEachRow" })
+    }
+    provide { http.Client.Stub(.empty()) } {
+        reply(200, [], [])?
+        assert (try fetch_all<Item>(config(), Query.new("CREATE TABLE x"))).err() == .Some(Error.WrongFormat { found: "" })
+        execute(config(), Query.new("CREATE TABLE x"))?
+    }
+}
+
+test "a failed connection is not mistaken for a server error" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_error(.Post, .Any, .Connect { detail: "refused" })
+        assert (try execute(config(), Query.new("SELECT 1"))).err()
+            == .Some(Error.Transport { kind: http.RequestError.Connect { detail: "refused" } })
+    }
+}
+
+test "wrong use sends nothing" {
+    provide { http.Client.Stub(.empty()) } {
+        let c = config()
+        c.url = "http://db:8123/?user=x"
+        assert (try execute(c, Query.new("SELECT 1"))).err() is .Some(Error.Usage { .. })
+        c = config()
+        c.password = "line\nbreak"
+        assert (try execute(c, Query.new("SELECT 1"))).err() is .Some(Error.Usage { .. })
+        let q = Query.new("SELECT 1").with_setting("wait_end_of_query", "0")
+        assert (try execute(config(), q)).err() is .Some(Error.Usage { .. })
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

@@ -1,0 +1,373 @@
+/// ClickHouse column types and the parser for their names, such as `Array(Nullable(String))`.
+namespace clickhouse
+
+/// Deepest nesting `Type.parse` accepts, so a hostile header cannot exhaust the stack.
+pub const MAX_TYPE_DEPTH: u64 = 32
+
+/// One `'name' = value` pair of an `Enum8` or `Enum16`.
+@derive(Eq, Show)
+pub struct EnumItem {
+    pub name: str
+    pub value: i16
+}
+
+/// One element of a `Tuple`, or one typed path of a `JSON`. `name` is empty when the server gave none.
+@derive(Eq, Show)
+pub struct TupleItem {
+    pub name: str
+    pub ty: Type
+}
+
+/// A ClickHouse column type. `timezone` is empty when the server did not name one.
+@derive(Eq, Show)
+pub enum Type {
+    Nothing
+    Bool
+    Int8
+    Int16
+    Int32
+    Int64
+    Int128
+    Int256
+    UInt8
+    UInt16
+    UInt32
+    UInt64
+    UInt128
+    UInt256
+    Float32
+    Float64
+    Decimal { precision: u8, scale: u8 }
+    String
+    FixedString { len: u64 }
+    Uuid
+    Ipv4
+    Ipv6
+    Date
+    Date32
+    DateTime { timezone: str }
+    DateTime64 { precision: u8, timezone: str }
+    Enum8 { items: Vec<EnumItem> }
+    Enum16 { items: Vec<EnumItem> }
+    Nullable { inner: Box<Type> }
+    LowCardinality { inner: Box<Type> }
+    Array { inner: Box<Type> }
+    Map { key: Box<Type>, value: Box<Type> }
+    Tuple { items: Vec<TupleItem> }
+    /// A value of one of `items`, or `NULL`. The server sorts them, and values refer to that order.
+    Variant { items: Vec<Type> }
+    /// Each value carries its own type.
+    Dynamic
+    /// `paths` are the ones with a declared type. Values at every other path are `Dynamic`.
+    Json { paths: Vec<TupleItem> }
+}
+
+/// Parses a type name as the server writes it in a RowBinary header.
+/// Fails `BadType` on bad grammar and `UnsupportedType` on types this version cannot read.
+pub fn Type.parse(name: str) -> Type fails { Error } {
+    let at: u64 = 0
+    let ty = parse_type(name, mut at, 0)?
+    if at != name.len() { fail bad_type(name, at) }
+    ty
+}
+
+/// The type whose RowBinary bytes `ty` shares: `LowCardinality(T)` is sent like `T`, and `Map(K, V)`
+/// like `Array(Tuple(K, V))`.
+pub fn Type.layout(ty: Type) -> Type {
+    match ty {
+        .LowCardinality { inner } => inner.view().layout(),
+        .Nullable { inner } => .Nullable { inner: Box.new(inner.view().layout()) },
+        .Array { inner } => .Array { inner: Box.new(inner.view().layout()) },
+        .Map { key, value } => {
+            let pair: Vec<TupleItem> = [
+                TupleItem { name: "", ty: key.view().layout() }, TupleItem { name: "", ty: value.view().layout() },
+            ]
+            .Array { inner: Box.new(Type.Tuple { items: pair }) }
+        },
+        .Tuple { items } => .Tuple { items: [TupleItem { name: i.name.clone(), ty: i.ty.layout() } for i in items] },
+        .Variant { items } => .Variant { items: [i.layout() for i in items] },
+        .Json { paths } => .Json { paths: [TupleItem { name: p.name.clone(), ty: p.ty.layout() } for p in paths] },
+        _ => ty.clone(),
+    }
+}
+
+priv fn bad_type(name: str, at: u64) -> Error { Error.BadType { name: name.clone(), at } }
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn skip_spaces(src: str, mut at: u64) {
+    while at < src.len() && src.byte(at) == ' ' { at += 1 }
+}
+
+priv fn eat(src: str, mut at: u64, want: u8) -> bool {
+    skip_spaces(src, mut at)
+    if at < src.len() && src.byte(at) == want {
+        at += 1
+        return true
+    }
+    false
+}
+
+priv fn expect(src: str, mut at: u64, want: u8) fails { Error } {
+    if !eat(src, mut at, want) { fail bad_type(src, at) }
+}
+
+priv fn parse_word(src: str, mut at: u64) -> str fails { Error } {
+    skip_spaces(src, mut at)
+    let from = at
+    while at < src.len() && is_word_byte(src.byte(at)) { at += 1 }
+    if at == from { fail bad_type(src, at) }
+    src[from..at].clone()
+}
+
+priv fn parse_number(src: str, mut at: u64, max: u64) -> u64 fails { Error } {
+    skip_spaces(src, mut at)
+    let from = at
+    let out: u64 = 0
+    while at < src.len() && src.byte(at) >= '0' && src.byte(at) <= '9' {
+        let digit = (src.byte(at) - '0').to_u64()
+        if out > (max - digit) / 10 { fail bad_type(src, from) }
+        out = out * 10 + digit
+        at += 1
+    }
+    if at == from { fail bad_type(src, at) }
+    out
+}
+
+/// Reads text between two `quote` bytes, resolving backslash escapes.
+priv fn parse_quoted(src: str, mut at: u64, quote_byte: u8) -> str fails { Error } {
+    expect(src, mut at, quote_byte)?
+    let from = at
+    let out = std.bytes.Bytes.new()
+    loop {
+        if at >= src.len() { fail bad_type(src, at) }
+        let c = src.byte(at)
+        at += 1
+        if c == quote_byte { break }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        if at >= src.len() { fail bad_type(src, at) }
+        let .Some(plain) = unescape(src.byte(at)) else { fail bad_type(src, at) }
+        out.push_byte(plain)
+        at += 1
+    }
+    out.to_str() catch { std.Malformed => fail bad_type(src, from) }
+}
+
+priv fn unescape(c: u8) -> Option<u8> {
+    match c {
+        '\'' => .Some('\''),
+        '`' => .Some('`'),
+        '\\' => .Some('\\'),
+        'n' => .Some('\n'),
+        't' => .Some('\t'),
+        'r' => .Some('\r'),
+        '0' => .Some(0),
+        'b' => .Some(8),
+        'f' => .Some(12),
+        _ => .None,
+    }
+}
+
+priv fn parse_enum_items(src: str, mut at: u64, min: i64, max: i64) -> Vec<EnumItem> fails { Error } {
+    let items: Vec<EnumItem> = []
+    expect(src, mut at, '(')?
+    loop {
+        let name = parse_quoted(src, mut at, '\'')?
+        expect(src, mut at, '=')?
+        let negative = eat(src, mut at, '-')
+        let start = at
+        let size = parse_number(src, mut at, 32768)?.to_i64()
+        let value = if negative { 0 - size } else { size }
+        if value < min || value > max { fail bad_type(src, start) }
+        items.push(EnumItem { name, value: value.to_i16() })
+        if !eat(src, mut at, ',') { break }
+    }
+    expect(src, mut at, ')')?
+    items
+}
+
+priv fn parse_inner(src: str, mut at: u64, depth: u64) -> Box<Type> fails { Error } {
+    expect(src, mut at, '(')?
+    let inner = parse_type(src, mut at, depth + 1)?
+    expect(src, mut at, ')')?
+    Box.new(move inner)
+}
+
+priv fn parse_map(src: str, mut at: u64, depth: u64) -> Type fails { Error } {
+    expect(src, mut at, '(')?
+    let key = parse_type(src, mut at, depth + 1)?
+    expect(src, mut at, ',')?
+    let value = parse_type(src, mut at, depth + 1)?
+    expect(src, mut at, ')')?
+    .Map { key: Box.new(move key), value: Box.new(move value) }
+}
+
+priv fn parse_decimal(src: str, mut at: u64) -> Type fails { Error } {
+    expect(src, mut at, '(')?
+    let start = at
+    let precision = parse_number(src, mut at, 76)?
+    expect(src, mut at, ',')?
+    let scale = parse_number(src, mut at, 76)?
+    if precision == 0 || scale > precision { fail bad_type(src, start) }
+    expect(src, mut at, ')')?
+    .Decimal { precision: precision.to_u8(), scale: scale.to_u8() }
+}
+
+/// The name before a tuple element's type, or an empty one. A word is a name when another word
+/// follows it, as in `Tuple(id UInt64)`.
+priv fn parse_item_name(src: str, mut at: u64) -> str fails { Error } {
+    skip_spaces(src, mut at)
+    if at < src.len() && src.byte(at) == '`' { return parse_quoted(src, mut at, '`')? }
+    let after = at
+    let word = parse_word(src, mut after)?
+    skip_spaces(src, mut after)
+    if after >= src.len() || !is_word_byte(src.byte(after)) { return "" }
+    at = after
+    word
+}
+
+priv fn parse_tuple(src: str, mut at: u64, depth: u64) -> Type fails { Error } {
+    expect(src, mut at, '(')?
+    // An empty tuple takes no bytes, so a corrupt array of them would never run out of input.
+    if eat(src, mut at, ')') { fail Error.UnsupportedType { name: "Tuple()" } }
+    let items: Vec<TupleItem> = []
+    loop {
+        let name = parse_item_name(src, mut at)?
+        items.push(TupleItem { name, ty: parse_type(src, mut at, depth + 1)? })
+        if !eat(src, mut at, ',') { break }
+    }
+    expect(src, mut at, ')')?
+    .Tuple { items }
+}
+
+priv fn parse_variant(src: str, mut at: u64, depth: u64) -> Type fails { Error } {
+    expect(src, mut at, '(')?
+    let items: Vec<Type> = []
+    loop {
+        items.push(parse_type(src, mut at, depth + 1)?)
+        if !eat(src, mut at, ',') { break }
+    }
+    // Values name their type with one byte, and 255 means `NULL`.
+    if items.len() > 255 { fail bad_type(src, at) }
+    expect(src, mut at, ')')?
+    .Variant { items }
+}
+
+/// Reads the optional `(max_types = 8)` of a `Dynamic`, which does not affect how it is sent.
+priv fn parse_dynamic(src: str, mut at: u64) -> Type fails { Error } {
+    if eat(src, mut at, '(') {
+        let _ = parse_word(src, mut at)?
+        expect(src, mut at, '=')?
+        let _ = parse_number(src, mut at, std.u32.MAX.to_u64())?
+        expect(src, mut at, ')')?
+    }
+    .Dynamic
+}
+
+/// Reads a path such as `a.b`, quoted or not.
+priv fn parse_path(src: str, mut at: u64) -> str fails { Error } {
+    skip_spaces(src, mut at)
+    if at < src.len() && src.byte(at) == '`' { return parse_quoted(src, mut at, '`')? }
+    let from = at
+    while at < src.len() && (is_word_byte(src.byte(at)) || src.byte(at) == '.') { at += 1 }
+    if at == from { fail bad_type(src, at) }
+    src[from..at].clone()
+}
+
+/// Reads the optional settings of a `JSON`: limits, skipped paths, and paths with a type. Only the
+/// last kind affects how values are sent.
+priv fn parse_json(src: str, mut at: u64, depth: u64) -> Type fails { Error } {
+    let paths: Vec<TupleItem> = []
+    if !eat(src, mut at, '(') { return .Json { paths } }
+    loop {
+        let quoted = eat(src, mut at, '`')
+        if quoted { at -= 1 }
+        let name = parse_path(src, mut at)?
+        if !quoted && eat(src, mut at, '=') {
+            let _ = parse_number(src, mut at, std.u32.MAX.to_u64())?
+        } else if !quoted && name == "SKIP" {
+            let skipped = parse_path(src, mut at)?
+            if skipped == "REGEXP" && eat(src, mut at, '\'') {
+                at -= 1
+                let _ = parse_quoted(src, mut at, '\'')?
+            }
+        } else {
+            paths.push(TupleItem { name, ty: parse_type(src, mut at, depth + 1)? })
+        }
+        if !eat(src, mut at, ',') { break }
+    }
+    expect(src, mut at, ')')?
+    .Json { paths }
+}
+
+priv fn parse_type(src: str, mut at: u64, depth: u64) -> Type fails { Error } {
+    if depth >= MAX_TYPE_DEPTH { fail bad_type(src, at) }
+    let word = parse_word(src, mut at)?
+    if simple_type(word) is .Some(ty) { return ty.clone() }
+    if word == "FixedString" {
+        expect(src, mut at, '(')?
+        let start = at
+        let len = parse_number(src, mut at, std.u32.MAX.to_u64())?
+        if len == 0 { fail bad_type(src, start) }
+        expect(src, mut at, ')')?
+        return .FixedString { len }
+    }
+    if word == "DateTime" {
+        if !eat(src, mut at, '(') { return .DateTime { timezone: "" } }
+        let timezone = parse_quoted(src, mut at, '\'')?
+        expect(src, mut at, ')')?
+        return .DateTime { timezone }
+    }
+    if word == "DateTime64" {
+        expect(src, mut at, '(')?
+        let precision = parse_number(src, mut at, 9)?.to_u8()
+        let timezone = if eat(src, mut at, ',') { parse_quoted(src, mut at, '\'')? } else { "" }
+        expect(src, mut at, ')')?
+        return .DateTime64 { precision, timezone }
+    }
+    if word == "Enum8" { return .Enum8 { items: parse_enum_items(src, mut at, -128, 127)? } }
+    if word == "Enum16" { return .Enum16 { items: parse_enum_items(src, mut at, -32768, 32767)? } }
+    if word == "Nullable" { return .Nullable { inner: parse_inner(src, mut at, depth)? } }
+    if word == "LowCardinality" { return .LowCardinality { inner: parse_inner(src, mut at, depth)? } }
+    if word == "Array" { return .Array { inner: parse_inner(src, mut at, depth)? } }
+    if word == "Map" { return parse_map(src, mut at, depth)? }
+    if word == "Tuple" { return parse_tuple(src, mut at, depth)? }
+    if word == "Variant" { return parse_variant(src, mut at, depth)? }
+    if word == "Dynamic" { return parse_dynamic(src, mut at)? }
+    if word == "JSON" { return parse_json(src, mut at, depth)? }
+    if word == "Decimal" { return parse_decimal(src, mut at)? }
+    fail Error.UnsupportedType { name: word }
+}
+
+priv fn simple_type(word: str) -> Option<Type> {
+    match word {
+        "Nothing" => .Some(Type.Nothing),
+        "Bool" => .Some(Type.Bool),
+        "Int8" => .Some(Type.Int8),
+        "Int16" => .Some(Type.Int16),
+        "Int32" => .Some(Type.Int32),
+        "Int64" => .Some(Type.Int64),
+        "Int128" => .Some(Type.Int128),
+        "Int256" => .Some(Type.Int256),
+        "UInt8" => .Some(Type.UInt8),
+        "UInt16" => .Some(Type.UInt16),
+        "UInt32" => .Some(Type.UInt32),
+        "UInt64" => .Some(Type.UInt64),
+        "UInt128" => .Some(Type.UInt128),
+        "UInt256" => .Some(Type.UInt256),
+        "Float32" => .Some(Type.Float32),
+        "Float64" => .Some(Type.Float64),
+        "String" => .Some(Type.String),
+        "UUID" => .Some(Type.Uuid),
+        "IPv4" => .Some(Type.Ipv4),
+        "IPv6" => .Some(Type.Ipv6),
+        "Date" => .Some(Type.Date),
+        "Date32" => .Some(Type.Date32),
+        _ => .None,
+    }
+}

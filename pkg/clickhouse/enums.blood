@@ -1,0 +1,52 @@
+/// Blood enums as `Enum8` and `Enum16` columns, matched by name so that the numbers stay in the table.
+namespace clickhouse
+
+/// Settings for one variant, as `@clickhouse.FromColumn(name: "...")`.
+pub struct EnumAttrs {
+    /// ClickHouse's name for the variant, when it is not the variant's own name.
+    pub name: str = ""
+}
+
+priv fn enum_items(ty: Type) -> Option<view Vec<EnumItem>> from { ty } {
+    match ty {
+        .Enum8 { items } | .Enum16 { items } => .Some(items),
+        _ => .None,
+    }
+}
+
+/// Whether `names` has every name of an enum column.
+pub fn clickhouse.internal.enum_accepts(ty: Type, names: [str]) -> bool {
+    let .Some(items) = enum_items(ty) else { return false }
+    for item in items {
+        let known = false
+        for name in names { if name == item.name { known = true } }
+        if !known { return false }
+    }
+    true
+}
+
+/// Reads an enum value and gives its name.
+pub fn clickhouse.internal.read_enum(ty: Type, b: [u8], mut at: u64) -> view str from { ty } fails { Error } {
+    let .Some(items) = enum_items(ty) else { fail not_accepted() }
+    let value = if ty is .Enum8 { .. } { clickhouse.wire.read_i8(b, mut at)?.to_i16() } else { clickhouse.wire.read_i16_le(b, mut at)? }
+    for i in 0..items.len() {
+        if items[i].value == value { return items[i].name }
+    }
+    fail Error.Malformed { detail: "enum number has no name" }
+}
+
+/// The failure for a name that no variant has, which `enum_accepts` rules out.
+@cold
+pub fn clickhouse.internal.unknown_enum<T>() -> T fails { Error } { fail not_accepted() }
+
+/// Appends the number that the column gives `name`.
+pub fn clickhouse.internal.write_enum(name: str, ty: Type, mut out: std.bytes.Bytes) fails { Error } {
+    let .Some(items) = enum_items(ty) else { fail cannot_write() }
+    for item in items {
+        if item.name == name {
+            if ty is .Enum8 { .. } { out.push_byte(item.value.to_u8()) } else { out.push_u16_le(item.value.to_u16()) }
+            return
+        }
+    }
+    fail Error.BadValue { detail: "the column's enum has no value called `$name`" }
+}

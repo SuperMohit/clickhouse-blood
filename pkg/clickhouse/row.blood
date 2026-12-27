@@ -1,0 +1,90 @@
+/// Decoding result rows into structs with `@derive(clickhouse.Row)`.
+namespace clickhouse
+
+/// Field settings for `@clickhouse.Row(...)`.
+pub struct RowAttrs {
+    /// The column to read, when it is not named after the field.
+    pub column: str = ""
+}
+
+/// A struct whose fields are columns. Derive it, then read rows with a `Decoder`.
+@deriver(clickhouse.derive_row, attrs: clickhouse.RowAttrs, uses: [clickhouse.internal.find_column, clickhouse.internal.read_field])
+pub trait Row {
+    /// The position in `h` of each field's column, in field order.
+    fn find_columns(h: Header) -> Vec<u64> fails { Error }
+    /// Reads every field. Field `i` has type `types[i]` and starts at `starts[i]`; when `starts` is
+    /// empty the fields follow each other from `at`, which moves past them.
+    fn read_fields(types: [Type], starts: [u64], b: [u8], mut at: u64) -> Self from {} fails { Error }
+}
+
+/// The position of the only column called `name`, once its type is known to suit `T`.
+pub fn clickhouse.internal.find_column<T: FromColumn>(h: Header, name: str) -> u64 fails { Error } {
+    let found: Option<u64> = .None
+    for i in 0..h.columns.len() {
+        if h.columns[i].name == name {
+            if found is .Some(_) { fail Error.DuplicateColumn { name: name.clone() } }
+            found = .Some(i)
+        }
+    }
+    let .Some(i) = found else { fail Error.MissingColumn { name: name.clone() } }
+    if !accepts_column<T>(h.columns[i].ty) {
+        fail Error.ColumnType { name: name.clone(), found: h.columns[i].ty.clone() }
+    }
+    i
+}
+
+/// Reads field `i` of a row; see `Row.read_fields`.
+@inline
+pub fn clickhouse.internal.read_field<T: FromColumn>(types: [Type], starts: [u64], b: [u8], mut at: u64, i: u64) -> T from {} fails { Error } {
+    if starts.len() == 0 { return T.read(types[i], b, mut at)? }
+    let pos = starts[i]
+    T.read(types[i], b, mut pos)?
+}
+
+/// Reads the rows of one result as `T`. Columns are matched to fields once, by `Decoder.new`.
+pub struct Decoder<T> {
+    /// The layout of every column when they must be located first; empty when the columns are
+    /// exactly the fields, in order.
+    priv columns: Vec<Type>
+    /// The layout of each field's column.
+    priv types: Vec<Type>
+    /// The column of each field.
+    priv fields: Vec<u64>
+    /// Where each column of the current row starts, reused between rows.
+    priv columns_at: Vec<u64>
+    /// Where each field of the current row starts, reused between rows.
+    priv starts: Vec<u64>
+}
+
+/// Matches the columns of `h` to the fields of `T` by name. Columns may come in any order, and
+/// columns that no field wants are skipped. Fails `MissingColumn`, `DuplicateColumn` or `ColumnType`.
+pub fn Decoder.new<T: Row>(h: Header) -> Decoder<T> fails { Error } {
+    let fields = T.find_columns(h)?
+    let in_order = fields.len() == h.columns.len()
+    for i in 0..fields.len() {
+        if fields[i] != i { in_order = false }
+    }
+    let types: Vec<Type> = [h.columns[i].ty.layout() for i in fields]
+    let columns: Vec<Type> = if in_order { [] } else { [c.ty.layout() for c in h.columns] }
+    let columns_at = Vec.with_capacity<u64>(columns.len())
+    let starts = Vec.with_capacity<u64>(fields.len())
+    Decoder { columns, types, fields, columns_at, starts }
+}
+
+/// Reads one row at `at` and moves past it. On failure `at` does not move; `Truncated` means more
+/// bytes are needed. It allocates only for fields that own memory, such as long strings.
+pub fn Decoder.read<T: Row>(mut d: Decoder<T>, b: [u8], mut at: u64) -> T fails { Error } {
+    let pos = at
+    d.starts.clear()
+    if d.columns.len() > 0 {
+        d.columns_at.clear()
+        for ty in d.columns {
+            d.columns_at.push(pos)
+            clickhouse.wire.skip_value(ty, b, mut pos)?
+        }
+        for column in d.fields { d.starts.push(d.columns_at[column]) }
+    }
+    let row = T.read_fields(d.types.view_of(), d.starts.view_of(), b, mut pos)?
+    at = pos
+    row
+}

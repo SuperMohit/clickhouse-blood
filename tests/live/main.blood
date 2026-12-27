@@ -1,0 +1,245 @@
+/// Runs the client against a throwaway server, at `LIVE_URL` or on 127.0.0.1:18123. See README.md.
+namespace live
+
+@derive(clickhouse.Row, Eq, Show)
+priv struct Order {
+    id: u64
+    at: clickhouse.DateTimeMillis
+    price: clickhouse.Decimal
+    note: Option<str>
+    tags: Vec<str>
+    attrs: Vec<(str, u8)>
+}
+
+@derive(clickhouse.Row, Eq, Show)
+priv struct Text { s: str }
+
+@derive(clickhouse.Row, Copy, Eq, Show)
+priv struct Number { n: u64 }
+
+@derive(clickhouse.Row, Eq, Show)
+priv struct Event { id: u64, body: clickhouse.Json, extra: clickhouse.Value, raw: str }
+
+/// Lets this server version create the types it still calls experimental.
+priv fn loose(sql: str) -> clickhouse.http.Query {
+    clickhouse.http.Query.new(sql).with_setting("allow_experimental_json_type", "1")
+        .with_setting("allow_experimental_variant_type", "1")
+}
+
+priv fn run_loose(c: clickhouse.http.Config, mut failed: u64) needs { http.Client, std.sys.Stdio } fails { clickhouse.http.Error, std.sys.IoError } {
+    clickhouse.http.execute(c, clickhouse.http.Query.new("DROP TABLE IF EXISTS blood_loose"))?
+    clickhouse.http.execute(c, loose("CREATE TABLE blood_loose (body JSON(user.id UInt32), id UInt64, extra Variant(String, UInt64)) ENGINE = Memory"))?
+    clickhouse.http.execute(c, loose("INSERT INTO blood_loose FORMAT JSONEachRow {\"id\": 1, \"body\": {\"user\": {\"id\": 7, \"name\": \"ann\"}, \"on\": true}, \"extra\": \"x\"} {\"id\": 2, \"body\": {}, \"extra\": 5}"))?
+    let rows = clickhouse.http.fetch_all<Event>(c, clickhouse.http.Query.new("SELECT *, toString(body) AS raw FROM blood_loose ORDER BY id"))?
+    check("JSON and Variant columns", rows.len() == 2
+        && rows[0].body.get("user.id") == .Some(clickhouse.Value.UInt { value: 7 })
+        && rows[0].body.get("user.name") == .Some(clickhouse.Value.Text { value: "ann" })
+        && rows[0].body.get("on") == .Some(clickhouse.Value.Bool { value: true })
+        && rows[0].raw.contains("\"name\":\"ann\"")
+        && rows[0].extra == clickhouse.Value.Text { value: "x" } && rows[1].extra == clickhouse.Value.UInt { value: 5 }, mut failed)?
+    let ids = clickhouse.http.fetch_all<Number>(c, clickhouse.http.Query.new("SELECT *, id AS n FROM blood_loose ORDER BY id"))?
+    check("JSON and Variant columns that are not in the struct", ids == [Number { n: 1 }, Number { n: 2 }], mut failed)?
+    clickhouse.http.execute(c, clickhouse.http.Query.new("DROP TABLE blood_loose"))?
+}
+
+priv fn check(name: str, ok: bool, mut failed: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !ok { failed += 1 }
+    let word = if ok { "ok  " } else { "FAIL" }
+    std.sys.Stdio.write_out("$word $name\n")?
+}
+
+priv fn run_streams(c: clickhouse.http.Config, mut failed: u64) needs { http.Client, std.sys.Stdio } fails { clickhouse.http.Error, std.sys.IoError } {
+    // Far more than the limit, which for a stream covers a single row.
+    let small = clickhouse.http.Config { max_reply_bytes: 1_000_000, ..c.clone() }
+    let count: u64 = 0
+    let sum: u64 = 0
+    clickhouse.http.for_each<Number>(small, clickhouse.http.Query.new("SELECT number AS n FROM numbers(30000000)")) { row =>
+        count += 1
+        sum += row.n
+        clickhouse.http.Flow.Continue
+    }?
+    check("streaming 30 million rows", count == 30000000 && sum == 449999985000000, mut failed)?
+
+    for limit in [1000003u64, 2999999u64] {
+        let q = clickhouse.http.Query.new("SELECT number AS n, throwIf(number = {at:UInt64}) FROM numbers(3000000)").with_param("at", "$limit")
+        let s = clickhouse.http.open_stream<Number>(small, q)?
+        defer s.close()
+        let rows: u64 = 0
+        let in_order = true
+        let end = loop {
+            match try s.next() {
+                .Ok(.Some(row)) => {
+                    if row.n != rows { in_order = false }
+                    rows += 1
+                },
+                .Ok(.None) => break false,
+                .Err(err) => break err is .Server { status: 200, code: 395, .. },
+            }
+        }
+        check("a stream that fails at row $limit, after $rows good rows", end && in_order && rows <= limit, mut failed)?
+    }
+
+    let taken: u64 = 0
+    clickhouse.http.for_each<Number>(small, clickhouse.http.Query.new("SELECT number AS n FROM system.numbers")) { _ =>
+        taken += 1
+        if taken == 10 { clickhouse.http.Flow.Stop } else { clickhouse.http.Flow.Continue }
+    }?
+    check("stopping an endless query early", taken == 10, mut failed)?
+    let after = clickhouse.http.fetch_one<Number>(small, clickhouse.http.Query.new("SELECT toUInt64(5) AS n"))?
+    check("a query after a stopped stream", after.n == 5, mut failed)?
+    let bad = try clickhouse.http.for_each<Number>(small, clickhouse.http.Query.new("SELEC 1")) { _ => clickhouse.http.Flow.Continue }
+    check("bad SQL in a stream", bad.err() is .Some(clickhouse.http.Error.Server { code: 62, .. }), mut failed)?
+}
+
+@derive(clickhouse.FromColumn, clickhouse.ToColumn, Copy, Eq, Show)
+priv enum Status { Active, @clickhouse.FromColumn(name: "on 'hold'") OnHold }
+
+/// One field for each kind of column that can be written.
+@derive(clickhouse.Row, clickhouse.InsertRow)
+priv struct Every {
+    id: u64
+    small: i8
+    ratio: f32
+    on: bool
+    @clickhouse.Row(column: "we`ird\\") name: str
+    code: std.bytes.Bytes
+    uuid: clickhouse.Uuid
+    day: clickhouse.Date32
+    at: clickhouse.DateTimeMillis
+    price: clickhouse.Decimal
+    big: clickhouse.Int256
+    ip4: std.sys.Ipv4Addr
+    ip6: std.sys.Ipv6Addr
+    note: Option<str>
+    tags: Vec<str>
+    attrs: Vec<(str, u8)>
+    pair: (u64, Option<str>)
+    deep: Vec<(u64, (u8, str))>
+    status: Status
+    past: Vec<Status>
+}
+
+priv const EVERY: str = "id UInt64, extra UInt8 DEFAULT 7, twice UInt64 MATERIALIZED id * 2, also UInt64 ALIAS id, kind AggregateFunction(sum, UInt8), small Int8, ratio Float32, on Bool, `we\\`ird\\\\` LowCardinality(String), code FixedString(3), uuid UUID, day Date32, at DateTime64(3, 'Asia/Kolkata'), price Decimal(18, 4), big Int256, ip4 IPv4, ip6 IPv6, note LowCardinality(Nullable(String)), tags Array(LowCardinality(String)), attrs Map(String, UInt8), pair Tuple(a UInt64, b Nullable(String)), deep Array(Tuple(a UInt64, b Tuple(`c  d` UInt8, e String))), status Enum8('Active' = 1, 'on \\'hold\\'' = -2), past Array(Enum16('Active' = 1000, 'on \\'hold\\'' = -300))"
+
+priv fn every(id: u64) -> Every {
+    let code = std.bytes.Bytes.new()
+    code.push_str("ab")
+    Every {
+        id, small: -5, ratio: 1.5, on: true, name: "tab\t é $id", code,
+        uuid: clickhouse.Uuid { hi: 0x0011223344556677, lo: 0x8899aabbccddeeff },
+        day: clickhouse.Date32 { days: -3653 }, at: clickhouse.DateTimeMillis { millis: 1704164645678 },
+        price: clickhouse.Decimal { unscaled: clickhouse.Int256.from_i64(-12345), scale: 4 },
+        big: clickhouse.Int256.from_i64(-7),
+        ip4: std.sys.Ipv4Addr.from_octets([192, 168, 1, 20]), ip6: std.sys.Ipv6Addr { hi: 0x20010db800000000, lo: 1 },
+        note: if id % 2 == 0 { .Some("even") } else { .None },
+        tags: ["a", "b"], attrs: [("k", 1)], pair: (id, .Some("x")), deep: [(1, (2, "y"))], status: Status.OnHold, past: [Status.Active, Status.OnHold],
+    }
+}
+
+/// What the server makes of the row `every(1)`, in its own words.
+priv const EVERY_TEXT: str = "1|7|2|-5|1.5|true|tab\t é 1|6162 00|00112233-4455-6677-8899-aabbccddeeff|1960-01-01|1704164645678|-1.2345|-7|192.168.1.20|2001:db8::1|NULL|['a','b']|{'k':1}|(1,'x')|[(1,(2,'y'))]|on 'hold'|['Active','on \\'hold\\'']"
+
+priv fn run_inserts(c: clickhouse.http.Config, mut failed: u64) needs { http.Client, std.sys.Stdio } fails { clickhouse.http.Error, std.sys.IoError } {
+    clickhouse.http.execute(c, clickhouse.http.Query.new("DROP TABLE IF EXISTS `blood ins`"))?
+    clickhouse.http.execute(c, clickhouse.http.Query.new("CREATE TABLE `blood ins` ($EVERY) ENGINE = MergeTree ORDER BY id"))?
+    check("inserting every kind of column", clickhouse.http.insert<Every>(c, "blood ins", [every(1), every(2)])? == 2, mut failed)?
+    let text = clickhouse.http.fetch_one<Text>(c, clickhouse.http.Query.new("SELECT concat(toString(id), '|', toString(extra), '|', toString(twice), '|', toString(small), '|', toString(ratio), '|', toString(on), '|', `we\\`ird\\\\`, '|', lower(hex(substring(code, 1, 2))), ' ', hex(substring(code, 3, 1)), '|', toString(uuid), '|', toString(day), '|', toString(toUnixTimestamp64Milli(at)), '|', toString(price), '|', toString(big), '|', toString(ip4), '|', toString(ip6), '|', ifNull(toString(note), 'NULL'), '|', toString(tags), '|', toString(attrs), '|', toString(pair), '|', toString(deep), '|', toString(status), '|', toString(past)) AS s FROM `blood ins` WHERE id = 1"))?
+    let back = clickhouse.http.fetch_one<Every>(c, clickhouse.http.Query.new("SELECT * EXCEPT kind FROM `blood ins` WHERE id = 1"))?
+    check("enums read back", back.status == Status.OnHold && back.past == [Status.Active, Status.OnHold], mut failed)?
+    check("the server sees the values that were inserted", text.s == EVERY_TEXT, mut failed)?
+    if text.s != EVERY_TEXT { std.sys.Stdio.write_out("  got  ${text.s}\n  want $EVERY_TEXT\n")? }
+
+    let s = clickhouse.http.open_inserter<Every>(c, "blood ins", clickhouse.http.InsertOptions { max_rows: 20000 })?
+    defer s.close()?
+    for id in 100..100100u64 { s.write(every(id))? }
+    s.flush()?
+    let total = clickhouse.http.fetch_one<Number>(c, clickhouse.http.Query.new("SELECT sum(id) AS n FROM `blood ins` WHERE id >= 100"))?
+    check("100,000 rows in batches", s.sent_rows() == 100000 && total.n == 5009950000, mut failed)?
+
+    clickhouse.http.execute(c, clickhouse.http.Query.new("DROP TABLE IF EXISTS blood_once"))?
+    clickhouse.http.execute(c, clickhouse.http.Query.new("CREATE TABLE blood_once (n UInt64) ENGINE = MergeTree ORDER BY n PARTITION BY n SETTINGS non_replicated_deduplication_window = 100"))?
+    let once = clickhouse.http.InsertOptions { max_rows: 2, dedup_token: "run" }
+    let rows = [Count { n: 1 }, Count { n: 2 }, Count { n: 3 }]
+    for _ in 0..2u64 { let _ = clickhouse.http.insert<Count>(c, "blood_once", rows, once)? }
+    let kept = clickhouse.http.fetch_one<Number>(c, clickhouse.http.Query.new("SELECT count() AS n FROM blood_once"))?
+    check("the same tokens store rows once", kept.n == 3, mut failed)?
+
+    let many = [Count { n: i } for i in 0..200u64]
+    check("a batch the server refuses", (try clickhouse.http.insert<Count>(c, "blood_once", many)).err()
+        is .Some(clickhouse.http.Error.Server { code: 252, .. }), mut failed)?
+    // Refused before it is read, while millions of rows are still being sent.
+    let huge = [Count { n: i } for i in 0..5000000u64]
+    let limits = clickhouse.http.InsertOptions { max_rows: 5000000, max_bytes: 100000000, settings: [("readonly", "1")] }
+    let early = (try clickhouse.http.insert<Count>(c, "blood_once", huge, limits)).err()
+    check("a large batch refused before it has all been sent", early is .Some(clickhouse.http.Error.Server { code: 164, .. }), mut failed)?
+    check("a table that does not exist", (try clickhouse.http.insert<Count>(c, "nowhere", rows)).err()
+        is .Some(clickhouse.http.Error.Server { code: 60, .. }), mut failed)?
+    clickhouse.http.execute(c, clickhouse.http.Query.new("DROP TABLE blood_once"))?
+    clickhouse.http.execute(c, clickhouse.http.Query.new("DROP TABLE `blood ins`"))?
+}
+
+@derive(clickhouse.Row, clickhouse.InsertRow, Copy)
+priv struct Count { n: u64 }
+
+priv fn run(url: str, mut failed: u64) needs { http.Client, std.sys.Stdio } fails { clickhouse.http.Error, std.sys.IoError } {
+    let c = clickhouse.http.Config { url: url.clone(), password: "probe" }
+    clickhouse.http.execute(c, clickhouse.http.Query.new("DROP TABLE IF EXISTS blood_live"))?
+    clickhouse.http.execute(c, clickhouse.http.Query.new("CREATE TABLE blood_live (attrs Map(String, UInt8), id UInt64, ip IPv6, at DateTime64(3), price Decimal(18, 4), note Nullable(String), tags Array(LowCardinality(String))) ENGINE = Memory"))?
+    clickhouse.http.execute(c, clickhouse.http.Query.new("INSERT INTO blood_live SELECT map('k', 1), number, '::1', fromUnixTimestamp64Milli(1704164645678 + toInt64(number)), number / 4, if(number % 2, NULL, 'even'), ['a', 'b'] FROM numbers(1000)"))?
+
+    let q = clickhouse.http.Query.new("SELECT * FROM blood_live WHERE id >= {min:UInt64} ORDER BY id").with_param("min", "998")
+    let rows = clickhouse.http.fetch_all<Order>(c, q)?
+    check("SELECT * with a parameter, and a column that is not in the struct", rows.len() == 2 && rows[1].id == 999
+        && rows[1].at == clickhouse.DateTimeMillis { millis: 1704164646677 } && rows[1].price.to_text() == "249.7500"
+        && rows[0].note == .Some("even") && rows[1].note == .None && rows[1].tags == ["a", "b"] && rows[1].attrs == [("k", 1)], mut failed)?
+
+    let odd = "back\\slash \\n tab\t line\n return\r quote' \"é\" & = % + '); DROP TABLE blood_live; --"
+    let echo = clickhouse.http.Query.new("SELECT {s:String} AS s").with_param("s", odd)
+    check("text parameters arrive unchanged", clickhouse.http.fetch_one<Text>(c, echo)?.s == odd, mut failed)?
+    let null = clickhouse.http.Query.new("SELECT toUInt64({x:Nullable(String)} IS NULL) AS n").with_null_param("x")
+    check("a NULL parameter", clickhouse.http.fetch_one<Number>(c, null)?.n == 1, mut failed)?
+
+    let many = clickhouse.http.fetch_all<Number>(c, clickhouse.http.Query.new("SELECT number AS n FROM numbers(1000000)"))?
+    let sum: u64 = 0
+    for m in many { sum += m.n }
+    check("a million rows", many.len() == 1000000 && sum == 499999500000, mut failed)?
+
+    let late = clickhouse.http.Query.new("SELECT throwIf(number = 2000000) + number AS n FROM numbers(3000000)")
+    check("a query that fails midway", (try clickhouse.http.fetch_all<Number>(c, late)).err()
+        is .Some(clickhouse.http.Error.Server { code: 395, .. }), mut failed)?
+    check("bad SQL", (try clickhouse.http.execute(c, clickhouse.http.Query.new("SELEC 1"))).err()
+        is .Some(clickhouse.http.Error.Server { code: 62, .. }), mut failed)?
+    check("a mismatched type", (try clickhouse.http.fetch_all<Number>(c, clickhouse.http.Query.new("SELECT 'x' AS n"))).err()
+        is .Some(clickhouse.http.Error.Decode { err: clickhouse.Error.ColumnType { .. }, .. }), mut failed)?
+    let wrong = clickhouse.http.Config { url: url.clone(), password: "nope" }
+    check("a wrong password", (try clickhouse.http.execute(wrong, clickhouse.http.Query.new("SELECT 1"))).err()
+        is .Some(clickhouse.http.Error.Server { code: 516 | 194, .. }), mut failed)?
+    let nowhere = clickhouse.http.Config { url: "http://127.0.0.1:1" }
+    check("no server", (try clickhouse.http.execute(nowhere, clickhouse.http.Query.new("SELECT 1"))).err()
+        is .Some(clickhouse.http.Error.Transport { .. }), mut failed)?
+    let small = clickhouse.http.Config { url: url.clone(), password: "probe", max_reply_bytes: 1000 }
+    check("a reply over the limit", (try clickhouse.http.fetch_all<Number>(small, clickhouse.http.Query.new("SELECT number AS n FROM numbers(1000)"))).err()
+        is .Some(clickhouse.http.Error.Reply { .. }), mut failed)?
+    clickhouse.http.execute(c, clickhouse.http.Query.new("DROP TABLE blood_live"))?
+    run_loose(c, mut failed)?
+    run_streams(c, mut failed)?
+    run_inserts(c, mut failed)?
+}
+
+pub fn main() fails { std.sys.IoError, Failed } {
+    let failed: u64 = 0
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        run(std.sys.Env.var("LIVE_URL") ?? "http://127.0.0.1:18123", mut failed) catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            err => {
+                std.sys.Stdio.write_out("FAIL stopped early: $err\n")?
+                failed += 1
+            },
+        }
+    }
+    if failed > 0 { fail Failed { checks: failed } }
+}
+
+/// Some checks did not pass.
+@derive(Copy, Show)
+pub struct Failed { pub checks: u64 }

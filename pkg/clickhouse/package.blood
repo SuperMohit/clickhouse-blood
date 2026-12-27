@@ -1,0 +1,6 @@
+/// ClickHouse types and RowBinary encoding. Pure: no network, files or clock.
+Package {
+    name: "clickhouse"
+    version: "0.1.0"
+    caps: []
+}

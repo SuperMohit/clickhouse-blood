@@ -1,0 +1,158 @@
+/// Reading a result row by row, without holding all of it.
+namespace clickhouse.http
+
+/// How much to ask the connection for at once.
+priv const READ_BYTES: u64 = 65_536
+/// The most of a late error's message to keep.
+priv const MAX_MESSAGE_BYTES: u64 = 65_536
+
+@derive(Copy, Eq)
+priv enum Progress {
+    /// More bytes may arrive.
+    Open
+    /// The server has sent everything.
+    Ended
+    /// An error was reported, so there is nothing more to read.
+    Failed
+}
+
+/// The rows of a running query. Take them with `next`, then `close` it, even when not all were read.
+pub linear struct RowStream<T> {
+    priv body: http.BodyHandle
+    priv decoder: clickhouse.Decoder<T>
+    /// Bytes that have arrived. Those before `at` belong to rows already returned.
+    priv buffer: std.bytes.Bytes
+    priv at: u64
+    priv progress: Progress
+    /// The tag that marks an error in this reply; empty on servers that send none.
+    priv tag: str
+    priv rows: u64
+    priv max_buffer: u64
+}
+
+/// Whether `for_each` should go on.
+@derive(Copy, Eq, Show)
+pub enum Flow { Continue, Stop }
+
+/// Runs `q` and returns once its first bytes are here. Rows then arrive as the server finds them, so a
+/// query can fail after some of its rows were returned.
+///
+/// Provide `http.Client.Reactor`: `http.ClientFetch` holds the whole reply in memory first.
+pub fn open_stream<T: clickhouse.Row>(c: Config, q: Query) -> RowStream<T> needs { http.Client } fails { Error } {
+    let req = build_request(c, q, .Streamed)?
+    let opened = http.Client.open(req) catch { err => fail from_client(err) }
+    let ok = opened.is_ok()
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    errdefer http.Client.close_body_quiet(move body)
+    let buffer = std.bytes.Bytes.new()
+    let progress = Progress.Open
+    if !ok || headers.contains(CODE_HEADER) {
+        while progress == .Open && buffer.len() < MAX_MESSAGE_BYTES { fill(mut body, mut buffer, mut progress)? }
+        fail server_error(status, headers, buffer.view_of())
+    }
+    let format = headers.get(FORMAT_HEADER) ?? ""
+    if format != FORMAT { fail Error.WrongFormat { found: format } }
+    let tag = headers.get("X-ClickHouse-Exception-Tag") ?? ""
+    let at: u64 = 0
+    let header = loop {
+        check_row_start(mut body, mut buffer, at, mut progress, tag)?
+        match try clickhouse.Header.read(buffer.view_of(), mut at) {
+            .Ok(h) => break h,
+            .Err(err) => {
+                if !(err is .Truncated) || progress != .Open { fail Error.Decode { row: 0, err } }
+                more(mut body, mut buffer, mut progress, c.max_reply_bytes)?
+            },
+        }
+    }
+    let decoder = clickhouse.Decoder.new<T>(header) catch { err => fail Error.Decode { row: 0, err } }
+    RowStream { body, decoder, buffer, at, progress, tag, rows: 0, max_buffer: c.max_reply_bytes }
+}
+
+/// The next row, or `.None` after the last one. `.None` means that the query succeeded: a failure at
+/// any point is an error here, after the rows that came before it.
+pub fn RowStream.next<T: clickhouse.Row>(mut s: RowStream<T>) -> Option<T> needs { http.Client } fails { Error } {
+    if s.progress == .Failed { fail Error.Usage { detail: "this stream has already failed" } }
+    try { next_row(mut s)? } catch {
+        err => {
+            s.progress = .Failed
+            fail err
+        },
+    }
+}
+
+priv fn next_row<T: clickhouse.Row>(mut s: RowStream<T>) -> Option<T> needs { http.Client } fails { Error } {
+    loop {
+        check_row_start(mut s.body, mut s.buffer, s.at, mut s.progress, s.tag)?
+        if s.at == s.buffer.len() {
+            if s.progress != .Open { return .None }
+        } else {
+            match try s.decoder.read(s.buffer.view_of(), mut s.at) {
+                .Ok(row) => {
+                    s.rows += 1
+                    return .Some(row)
+                },
+                .Err(err) => {
+                    if !(err is .Truncated) || s.progress != .Open { fail Error.Decode { row: s.rows, err } }
+                },
+            }
+        }
+        // Keep only the unfinished row, so the buffer does not grow with the result.
+        if s.at > 0 {
+            let left = s.buffer.len() - s.at
+            s.buffer.copy_within(0, s.at, left)
+            s.buffer.truncate(left)
+            s.at = 0
+        }
+        more(mut s.body, mut s.buffer, mut s.progress, s.max_buffer)?
+    }
+}
+
+/// Stops reading and lets go of the connection. The server stops a query that still has rows to send.
+pub fn RowStream.close<T>(move s: RowStream<T>) needs { http.Client } {
+    let RowStream { body, .. } = move s
+    http.Client.close_body_quiet(move body)
+}
+
+/// Runs `q` and hands each row to `f` until it returns `Stop`. Rows before a failure have already been
+/// handed over when this fails.
+pub fn for_each<T: clickhouse.Row>(c: Config, q: Query, f: T -> Flow) needs { http.Client } fails { Error } {
+    let s = open_stream<T>(c, q)?
+    defer s.close()
+    while s.next()? is .Some(row) {
+        if f(row) == .Stop { return }
+    }
+}
+
+/// Fails with the server's error if there is one at `at`, reading on until that is certain.
+priv fn check_row_start(mut body: http.BodyHandle, mut buffer: std.bytes.Bytes, at: u64, mut progress: Progress, tag: str) needs { http.Client } fails { Error } {
+    loop {
+        match classify(buffer.view_of()[at..buffer.len()], tag) {
+            .Row => return,
+            .Unclear => {
+                // At the end, or with nothing here yet, the caller decides what is missing.
+                if progress != .Open || at == buffer.len() { return }
+                fill(mut body, mut buffer, mut progress)?
+            },
+            .Failed { skip } => {
+                let from = at + skip
+                while progress == .Open && buffer.len() - from < MAX_MESSAGE_BYTES {
+                    // The connection may break here on purpose. The message matters more.
+                    if (try fill(mut body, mut buffer, mut progress)) is .Err(_) { progress = .Failed }
+                }
+                fail late_error(buffer.view_of()[from..buffer.len()], tag)
+            },
+        }
+    }
+}
+
+/// Appends the next bytes to a buffer that holds one unfinished row, which must stay under `max`.
+priv fn more(mut body: http.BodyHandle, mut buffer: std.bytes.Bytes, mut progress: Progress, max: u64) needs { http.Client } fails { Error } {
+    if buffer.len() >= max { fail Error.Reply { kind: http.ResponseError.BodyTooLarge { seen: buffer.len(), max } } }
+    fill(mut body, mut buffer, mut progress)?
+}
+
+priv fn fill(mut body: http.BodyHandle, mut buffer: std.bytes.Bytes, mut progress: Progress) needs { http.Client } fails { Error } {
+    let chunk = http.Client.read_body(mut body, READ_BYTES) catch { err => fail from_client(err) }
+    buffer.push_bytes(chunk.data)
+    if chunk.done { progress = .Ended }
+}
